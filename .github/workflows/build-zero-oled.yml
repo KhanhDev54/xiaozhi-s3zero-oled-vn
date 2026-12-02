@@ -46,10 +46,67 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  bruce:
+    name: Build Bruce (headless, WebUI) for S3 Zero
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      BRUCE_REPO: https://github.com/pr3y/Bruce.git
+      # Pinned so a change upstream cannot silently break this board.
+      BRUCE_REF: 2b6ba4d490bfcf94ce2574c6154537dbd5838c3d
+      BRUCE_ENV: waveshare-esp32s3-zero-oled
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Fetch Bruce source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q bruce-src
+          cd bruce-src
+          git remote add origin "$BRUCE_REPO"
+          git fetch -q --depth 1 origin "$BRUCE_REF"
+          git checkout -q FETCH_HEAD
+          git submodule update -q --init --recursive --depth 1
+          mkdir -p "boards/$BRUCE_ENV"
+          cp ../bruce/board/* "boards/$BRUCE_ENV/"
+          sed -i "s/-DBRUCE_VERSION=/-DBRUCE_VERSION='\"${BRUCE_REF::7}\"' ; /g" platformio.ini
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: bruce-pio-${{ env.BRUCE_REF }}
+
+      - name: Build
+        shell: bash
+        working-directory: bruce-src
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends gcc-multilib libc6-dev-i386
+          pip install -q requests esptool intelhex platformio
+          pio run -e "$BRUCE_ENV" | tee build.log | tail -n 60
+          ls -la Bruce-*.bin
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: bruce-${{ env.BRUCE_ENV }}_${{ github.sha }}
+          path: bruce-src/Bruce-${{ env.BRUCE_ENV }}.bin
+          if-no-files-found: error
+          retention-days: 30
+
   pages:
     name: Publish web flasher (GitHub Pages)
-    needs: build
-    if: github.event_name != 'pull_request'
+    needs: [build, bruce]
+    # Publish the chatbot even if the Bruce build fails.
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -70,6 +127,13 @@ jobs:
         with:
           name: ${{ env.VARIANT }}_${{ github.sha }}
           path: dl
+
+      - name: Download Bruce firmware
+        if: needs.bruce.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: bruce-waveshare-esp32s3-zero-oled_${{ github.sha }}
+          path: dl-bruce
 
       - name: Assemble site
         shell: bash
@@ -101,6 +165,30 @@ jobs:
             ]
           }
           JSON
+          BRUCE_BIN=$(find dl-bruce -name 'Bruce-*.bin' 2>/dev/null | head -1 || true)
+          if [ -n "$BRUCE_BIN" ]; then
+            cp "$BRUCE_BIN" site/firmware/bruce-s3zero-webui.bin
+            BSIZE=$(stat -c %s site/firmware/bruce-s3zero-webui.bin)
+            python3 - "$BSIZE" "$DATE" <<'PY'
+          import json, sys
+          p = "site/firmware.json"
+          d = json.load(open(p))
+          d["firmwares"].append({
+              "name": "Bruce (WebUI, không dùng màn OLED)",
+              "file": "firmware/bruce-s3zero-webui.bin",
+              "address": 0,
+              "chip": "ESP32-S3",
+              "version": "Bruce 2b6ba4d",
+              "commit": "2b6ba4d490bfcf94ce2574c6154537dbd5838c3d",
+              "date": sys.argv[2],
+              "size": int(sys.argv[1]),
+              "flash_mb": 4,
+              "board": "ESP32-S3 Zero + OLED 0.96\" (4MB)",
+              "notes": "Bruce firmware, điều khiển qua WebUI: Wi-Fi BruceNet / brucenet, mở http://172.0.0.1 (admin / bruce). Màn OLED không hiển thị."
+          })
+          json.dump(d, open(p, "w"), ensure_ascii=False, indent=2)
+          PY
+          fi
           python3 -m json.tool site/firmware.json > /dev/null
           ls -la site site/firmware
 
