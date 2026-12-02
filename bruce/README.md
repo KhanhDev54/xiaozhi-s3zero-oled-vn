@@ -18,6 +18,11 @@ Thư mục này chỉ chứa phần cấu hình board của mình. Mã nguồn B
 Có thể đổi Wi-Fi/mật khẩu trong WebUI. Nếu đã lưu một mạng Wi-Fi quen, mạch sẽ vào mạng đó
 và OLED hiện IP mới.
 
+## Tiếng Việt
+
+Giao diện WebUI (nút, hộp thoại, quản lý file) được dịch sang tiếng Việt lúc build bằng
+`webui_vi.py`. Menu bên trong Bruce (hiện trong khung **Điều khiển**) vẫn là tiếng Anh.
+
 ## Giới hạn
 
 - Màn OLED **không hiển thị menu Bruce** (Bruce không có driver SSD1306, và giao diện của nó cần màn
@@ -43,6 +48,7 @@ Tất cả đổi được lúc chạy trong Config > Set Device pins.
 
 - `board/waveshare-esp32s3-zero-oled.ini`: môi trường PlatformIO (4MB flash, PSRAM quad, không màn hình).
 - `board/interface.cpp`: khai báo chân, tự mở WebUI khi khởi động.
+- `webui_vi.py`: bảng dịch WebUI sang tiếng Việt, chạy lúc build.
 - `board/oled_status.cpp`, `oled_status.h`, `oled_font.h`: màn trạng thái trên OLED.
 
 Bruce dùng giấy phép AGPL-3.0. Font 5x7 lấy từ Adafruit_GFX (BSD).

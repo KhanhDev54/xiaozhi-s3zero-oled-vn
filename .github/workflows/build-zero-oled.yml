@@ -71,6 +71,8 @@ jobs:
           git submodule update -q --init --recursive --depth 1
           mkdir -p "boards/$BRUCE_ENV"
           cp ../bruce/board/* "boards/$BRUCE_ENV/"
+          # Vietnamese WebUI (fails if a pinned-commit string no longer matches)
+          python3 ../bruce/webui_vi.py embedded_resources/web_interface
           sed -i "s/-DBRUCE_VERSION=/-DBRUCE_VERSION='\"${BRUCE_REF::7}\"' ; /g" platformio.ini
 
       - uses: actions/setup-python@v5
