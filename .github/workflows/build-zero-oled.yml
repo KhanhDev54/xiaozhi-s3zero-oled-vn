@@ -113,11 +113,6 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
     env:
       VARIANT: esp32s3-zero-oled-096
     steps:
@@ -194,13 +189,29 @@ jobs:
           python3 -m json.tool site/firmware.json > /dev/null
           ls -la site site/firmware
 
-      - name: Configure Pages
-        uses: actions/configure-pages@v5
-
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
           path: site
+
+  # Deploy in its own job: when deploy-pages ran in the same job right after the upload,
+  # it sometimes could not see the "github-pages" artifact yet ("No artifacts named
+  # github-pages were found"), and re-running that job then failed with duplicates.
+  deploy:
+    name: Deploy web flasher (GitHub Pages)
+    needs: pages
+    if: ${{ !cancelled() && needs.pages.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
 
       - name: Deploy to GitHub Pages
         id: deploy
