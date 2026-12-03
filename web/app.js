@@ -178,15 +178,33 @@ async function useLocalFile(file) {
 }
 
 // ---------- serial actions ----------
+// esptool-js closes the port by cancelling its reader and then waiting until
+// port.readable is no longer locked. Real Web Serial drops port.readable after a
+// cancel; the WebUSB polyfill keeps the old (still locked) stream, so that wait never
+// ends and the page hangs right after "Changed". Release the lock ourselves.
+function patchUsbTransport(t) {
+  t.disconnect = async function () {
+    if (this.reader) {
+      try { await this.reader.cancel(); } catch (_) {}
+      try { this.reader.releaseLock(); } catch (_) {}
+    }
+    try { await this.device.close(); } catch (_) {}
+    this.reader = undefined;
+  };
+}
+
 async function connect() {
   busy = true; refreshButtons();
   setStatus("busy", "Đang kết nối…");
   try {
     const port = await SERIAL.requestPort();
     transport = new Transport(port, true);
+    if (VIA_WEBUSB) patchUsbTransport(transport);
     loader = new ESPLoader({
       transport,
-      baudrate: parseInt(els.baud.value, 10),
+      // Over WebUSB the board's native USB port runs at full USB speed whatever the
+      // baud rate, so skip esptool's baud change (it reopens the port, see below).
+      baudrate: VIA_WEBUSB ? 115200 : parseInt(els.baud.value, 10),
       romBaudrate: 115200,
       terminal,
     });
