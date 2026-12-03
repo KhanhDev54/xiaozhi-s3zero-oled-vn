@@ -4,8 +4,12 @@ import { serial as usbSerial } from "./web-serial-polyfill.js";
 
 // Web Serial on desktop Chrome/Edge. Chrome on Android has WebUSB but (often) no Web Serial:
 // fall back to the WebUSB polyfill, which speaks USB CDC-ACM to the ESP32-S3 USB port.
-const HAS_WEB_SERIAL = "serial" in navigator;
-const VIA_WEBUSB = !HAS_WEB_SERIAL && "usb" in navigator;
+// Newer Chrome on Android does expose navigator.serial, but there it only lists Bluetooth
+// serial ports, never the board on the USB cable ("no compatible devices"). On Android use
+// WebUSB whenever it is available.
+const IS_ANDROID = /Android/i.test(navigator.userAgent);
+const VIA_WEBUSB = "usb" in navigator && (IS_ANDROID || !("serial" in navigator));
+const HAS_WEB_SERIAL = !VIA_WEBUSB && "serial" in navigator;
 const SERIAL = HAS_WEB_SERIAL ? navigator.serial : (VIA_WEBUSB ? usbSerial : null);
 
 const $ = (id) => document.getElementById(id);
