@@ -13,7 +13,8 @@
 //
 // Free header pins carry the external modules:
 //   IR TX 13, IR RX 14, one-pin RF TX 13 / RX 14
-//   SPI: SCK 15, MISO 16, MOSI 17, CS 18 (SD / CC1101 / NRF24 / PN532 share it)
+//   SPI: SCK 15, MISO 16, MOSI 17, CS 18 (CC1101 / NRF24 / PN532 share it;
+//        SD is left off by default -- see _setup_gpio)
 //   UART: RX 44, TX 43
 // Everything is remappable at runtime from Config > Set Device pins.
 
@@ -32,7 +33,12 @@ void _setup_gpio() {
 
     // sck, miso, mosi, cs[, gdo0/ce, gdo2]
     bruceConfigPins.outer_bus = {(gpio_num_t)15, (gpio_num_t)16, (gpio_num_t)17, (gpio_num_t)18};
-    bruceConfigPins.SDCARD_bus = {(gpio_num_t)15, (gpio_num_t)16, (gpio_num_t)17, (gpio_num_t)18};
+    // SD card left unconfigured on purpose: there is no card slot on this
+    // board. serveWebUIFile() and /systeminfo call setupSdCard() on every
+    // request, and with SD pins set but no card present each call re-runs a
+    // slow, failing SPI SD.begin() (the mount is never cached), which stalls
+    // the WebUI's async server right after login. A user who wires an SD
+    // module can set these pins at runtime in Config > Set Device pins.
     bruceConfigPins.PN532_bus = {(gpio_num_t)15, (gpio_num_t)16, (gpio_num_t)17, (gpio_num_t)18};
     bruceConfigPins.CC1101_bus = {
         (gpio_num_t)15, (gpio_num_t)16, (gpio_num_t)17, (gpio_num_t)18, (gpio_num_t)14, GPIO_NUM_NC

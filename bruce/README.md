@@ -29,7 +29,8 @@ Giao diện WebUI (nút, hộp thoại, quản lý file) được dịch sang ti
   tối thiểu khoảng 128x128). OLED chỉ là màn trạng thái do `oled_status.cpp` vẽ.
 - 3 nút bấm không dùng trong bản này, vì không có menu nào hiện ra để điều khiển.
 - Loa MAX98357A và micro INMP441 chưa được nối vào Bruce.
-- IR, Sub-GHz (CC1101), NRF24, RFID, thẻ SD cần gắn module ngoài.
+- IR, Sub-GHz (CC1101), NRF24, RFID cần gắn module ngoài.
+- Thẻ SD tắt mặc định (mạch không có khe SD). Nếu gắn module SD, bật lại chân trong Config > Set Device pins.
 
 ## Chân dành cho module ngoài
 
@@ -37,7 +38,7 @@ Giao diện WebUI (nút, hộp thoại, quản lý file) được dịch sang ti
 |---|---|
 | IR TX / RX | GPIO13 / GPIO14 |
 | RF một chân TX / RX | GPIO13 / GPIO14 |
-| SPI (SD, CC1101, NRF24, PN532) | SCK 15, MISO 16, MOSI 17, CS 18, GDO0/CE 14 |
+| SPI (CC1101, NRF24, PN532; SD nếu gắn module) | SCK 15, MISO 16, MOSI 17, CS 18, GDO0/CE 14 |
 | I2C (dùng chung với OLED) | SDA 8, SCL 9 |
 | UART | RX 44, TX 43 |
 | LED RGB trên bo | GPIO21 |
