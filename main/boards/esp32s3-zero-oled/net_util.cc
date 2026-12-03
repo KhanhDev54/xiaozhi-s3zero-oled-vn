@@ -5,6 +5,7 @@
 
 #include <memory>
 
+#include <esp_log.h>
 #include <http.h>
 
 #include "board.h"
@@ -71,10 +72,22 @@ bool HttpPostForm(const std::string& url, const std::string& form, const std::st
         return false;
     }
     auto http = network->CreateHttp(0);
-    http->SetHeader("User-Agent", "Mozilla/5.0 (xiaozhi-s3zero-oled-vn)");
+    // sjc.com.vn answers 403 to the short device User-Agent: send what its own web page sends
+    http->SetHeader("User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/131.0.0.0 Safari/537.36");
+    http->SetHeader("Accept", "application/json, text/javascript, */*; q=0.01");
+    http->SetHeader("Accept-Language", "vi-VN,vi;q=0.9,en;q=0.8");
     http->SetHeader("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
     http->SetHeader("X-Requested-With", "XMLHttpRequest");
-    if (!referer.empty()) http->SetHeader("Referer", referer);
+    if (!referer.empty()) {
+        http->SetHeader("Referer", referer);
+        std::string origin = referer;
+        size_t p = origin.find("://");
+        size_t h = p == std::string::npos ? std::string::npos : origin.find('/', p + 3);
+        if (h != std::string::npos) origin = origin.substr(0, h);
+        http->SetHeader("Origin", origin);
+    }
     http->SetContent(std::string(form));
     if (auto opened = http->Open("POST", url); !opened) {
         error = "open failed: " + opened.error().ToString();
@@ -83,6 +96,20 @@ bool HttpPostForm(const std::string& url, const std::string& form, const std::st
     auto status = http->GetStatusCode();
     if (!status || *status != 200) {
         error = status ? "HTTP " + std::to_string(*status) : "status failed";
+        if (status) {
+            // Log the start of the error page (tells a firewall block from a server error)
+            char snippet[201] = {0};
+            auto n = http->Read(snippet, sizeof(snippet) - 1);
+            if (n && *n > 0) {
+                size_t len = (size_t)*n;
+                for (size_t i = 0; i < len; i++) {
+                    if (snippet[i] == '\n' || snippet[i] == '\r') snippet[i] = ' ';
+                }
+                snippet[len] = 0;
+            }
+            ESP_LOGW("NetUtil", "POST %s -> %d, Server: %s, body: %s", url.c_str(), *status,
+                     http->GetResponseHeader("Server").c_str(), snippet);
+        }
         http->Close();
         return false;
     }
