@@ -1,5 +1,12 @@
 // Xiaozhi 2.8" web flasher — esptool-js over Web Serial
 import { ESPLoader, Transport } from "https://unpkg.com/esptool-js@0.5.7/bundle.js";
+import { serial as usbSerial } from "./web-serial-polyfill.js";
+
+// Web Serial on desktop Chrome/Edge. Chrome on Android has WebUSB but (often) no Web Serial:
+// fall back to the WebUSB polyfill, which speaks USB CDC-ACM to the ESP32-S3 USB port.
+const HAS_WEB_SERIAL = "serial" in navigator;
+const VIA_WEBUSB = !HAS_WEB_SERIAL && "usb" in navigator;
+const SERIAL = HAS_WEB_SERIAL ? navigator.serial : (VIA_WEBUSB ? usbSerial : null);
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -171,7 +178,7 @@ async function connect() {
   busy = true; refreshButtons();
   setStatus("busy", "Đang kết nối…");
   try {
-    const port = await navigator.serial.requestPort();
+    const port = await SERIAL.requestPort();
     transport = new Transport(port, true);
     loader = new ESPLoader({
       transport,
@@ -298,7 +305,7 @@ function monButtons() {
 async function monOpen() {
   if (loader) { log("Hãy bấm Ngắt ở trên trước khi mở log."); return; }
   try {
-    mon.port = await navigator.serial.requestPort();
+    mon.port = await SERIAL.requestPort();
     await mon.port.open({ baudRate: 115200 });
   } catch (e) {
     monWrite(`[Không mở được cổng: ${e.message || e}]\n`);
@@ -356,7 +363,7 @@ function monInit() {
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   });
-  if (!("serial" in navigator)) monEls.open.disabled = true;
+  if (!SERIAL) monEls.open.disabled = true;
   monButtons();
 }
 
@@ -419,19 +426,21 @@ function unbindInit() {
     location.href = "mailto:" + UNBIND_TO + "?subject=" + encodeURIComponent(m.subject) +
       "&body=" + encodeURIComponent(m.body);
   });
-  if (!("serial" in navigator)) $("btnReadMac").disabled = true;
+  if (!SERIAL) $("btnReadMac").disabled = true;
 }
 
 // ---------- wiring ----------
 function init() {
   log("Sẵn sàng.");
-  if (!("serial" in navigator)) {
+  if (!SERIAL) {
     els.unsupported.hidden = false;
     els.connect.disabled = true;
-    log("❌ Trình duyệt không hỗ trợ Web Serial — dùng Chrome/Edge trên máy tính.");
+    log("❌ Trình duyệt không hỗ trợ Web Serial/WebUSB — dùng Chrome/Edge trên máy tính hoặc Chrome trên Android.");
   } else {
-    log("✅ Trình duyệt tương thích.");
-    navigator.serial.addEventListener("disconnect", async () => {
+    log(VIA_WEBUSB
+      ? "✅ Dùng WebUSB (điện thoại Android): cắm mạch bằng cáp OTG rồi bấm Kết nối."
+      : "✅ Trình duyệt tương thích.");
+    (HAS_WEB_SERIAL ? navigator.serial : navigator.usb).addEventListener("disconnect", async () => {
       if (loader && !busy) {
         log("⚠️ Mạch đã bị rút ra.");
         await safeDisconnect();
