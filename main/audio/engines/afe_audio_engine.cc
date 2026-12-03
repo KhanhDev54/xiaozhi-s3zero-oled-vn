@@ -243,6 +243,13 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
         return false;
     }
 
+    // KenDev: the English-trained wake word models rarely fired for Vietnamese speakers at
+    // the default threshold (model default ~0.65). Make the first model a bit more sensitive.
+    if (wake_detector_ == WakeDetector::kWakeNet && afe_iface_->set_wakenet_threshold != nullptr) {
+        int r = afe_iface_->set_wakenet_threshold(afe_data_, 1, 0.55f);
+        ESP_LOGI(TAG, "WakeNet threshold -> 0.55 (ret %d)", r);
+    }
+
     const char* detector = wake_detector_ == WakeDetector::kWakeNet
                                ? "WakeNet"
                                : (wake_detector_ == WakeDetector::kMultiNet ? "MultiNet" : "none");
