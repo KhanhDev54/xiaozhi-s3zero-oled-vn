@@ -13,7 +13,7 @@ extern std::atomic<int> g_kendev_audio_peak;
 // Design units (scale 1.0): body 30x25, features placed relative to its centre/top.
 static const float kBodyW = 30.0f;
 static const float kBodyH = 25.0f;
-static const float kLargeScale = 1.5f;
+static const float kLargeScale = 1.35f;
 
 static lv_point_precise_t P(int x, int y) {
     lv_point_precise_t p;
@@ -199,7 +199,9 @@ void MochiFace::Draw() {
     int bw = S(kBodyW) + bob_;
     int bh = S(kBodyH) - bob_;
     int bx = (w_ - bw) / 2;
-    int by = large_ ? (h_ - S(kBodyH) - 2) : ((h_ - S(kBodyH)) / 2 + 2);
+    // Large mode: keep 5 px free at the bottom. On the device the last rows of the
+    // content area were cut off and the bottom of the face was missing.
+    int by = large_ ? (h_ - S(kBodyH) - 5) : ((h_ - S(kBodyH)) / 2 + 2);
     by += bob_ * 2;  // the top drops by 2 when squashed so the bottom stays on the "floor"
     lv_obj_set_pos(body_, bx, by);
     lv_obj_set_size(body_, bw, bh);
