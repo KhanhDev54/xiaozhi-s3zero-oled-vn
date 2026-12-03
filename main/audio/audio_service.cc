@@ -1,5 +1,6 @@
 #include "audio_service.h"
 #include <esp_log.h>
+#include <cmath>
 #include <cstring>
 
 #define RATE_CVT_CFG(_src_rate, _dest_rate, _channel)                                        \
@@ -311,6 +312,24 @@ void AudioService::AudioInputTask() {
             int samples = 160;  // 10ms
             std::vector<int16_t> data;
             if (ReadAudioData(data, 16000, samples)) {
+                // KenDev: mic level every ~5 s while waiting for the wake word, to tell a
+                // quiet/dead microphone from a wake word that is simply not recognised
+                if (bits & AS_EVENT_WAKE_WORD_RUNNING) {
+                    static int lvl_chunks = 0, lvl_peak = 0;
+                    static double lvl_sq = 0;
+                    for (int16_t v : data) {
+                        int a = v < 0 ? -v : v;
+                        if (a > lvl_peak) lvl_peak = a;
+                        lvl_sq += (double)v * v;
+                    }
+                    if (++lvl_chunks >= 500) {
+                        ESP_LOGI(TAG, "Mic level (wake word on): peak %d, rms %d", lvl_peak,
+                                 (int)sqrt(lvl_sq / (lvl_chunks * samples)));
+                        lvl_chunks = 0;
+                        lvl_peak = 0;
+                        lvl_sq = 0;
+                    }
+                }
                 audio_engine_->Feed(std::move(data));
                 continue;
             }
