@@ -812,6 +812,14 @@ void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT
 
 void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
 
+void Application::EndConversationIfListening() {
+    Schedule([this]() {
+        if (GetDeviceState() == kDeviceStateListening && protocol_ && protocol_->IsAudioChannelOpened()) {
+            protocol_->CloseAudioChannel();
+        }
+    });
+}
+
 void Application::HandleToggleChatEvent() {
     auto state = GetDeviceState();
 

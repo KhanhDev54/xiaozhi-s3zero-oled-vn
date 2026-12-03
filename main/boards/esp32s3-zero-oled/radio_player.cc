@@ -190,24 +190,28 @@ void RadioPlayer::Run() {
     // conversation starts.
     // The model does not always end the conversation after starting the radio: the device
     // then stays in "listening" and the radio never starts. Once the assistant has finished
-    // its short reply (state back to listening for ~0.6 s), end the conversation ourselves.
+    // its reply (state back to listening for ~1 s), end the conversation ourselves. Only
+    // close while still listening (ToggleChatState() would abort speech that started in
+    // between), and try again if the device is still listening a few seconds later.
     int listening_ticks = 0;
-    bool closed_chat = false;
+    int close_attempts = 0;
     for (int i = 0; !stop_requested_; i++) {
         DeviceState st = app.GetDeviceState();
         if (st == kDeviceStateIdle) break;
         if (i > 1200) {  // ~2 minutes
-            ESP_LOGW(TAG, "Device never became idle, giving up");
+            ESP_LOGW(TAG, "Device never became idle (state %d), giving up", (int)st);
             return;
         }
         listening_ticks = st == kDeviceStateListening ? listening_ticks + 1 : 0;
-        if (!closed_chat && listening_ticks >= 6) {
-            ESP_LOGI(TAG, "Ending the conversation so the radio can play");
-            app.ToggleChatState();  // listening -> close audio channel -> idle
-            closed_chat = true;
+        if (listening_ticks >= 10 && close_attempts < 5) {
+            ESP_LOGI(TAG, "Ending the conversation so the radio can play (attempt %d)", close_attempts + 1);
+            app.EndConversationIfListening();
+            close_attempts++;
+            listening_ticks = -20;  // give it ~3 s before trying again
         }
         vTaskDelay(pdMS_TO_TICKS(100));
     }
+    ESP_LOGI(TAG, "Device idle, connecting to the stream");
     if (stop_requested_) return;
 
     std::unique_ptr<Http> http;

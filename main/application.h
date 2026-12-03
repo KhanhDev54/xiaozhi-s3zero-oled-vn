@@ -108,6 +108,12 @@ public:
      */
     void StopListening();
 
+    /**
+     * End the conversation only if the device is still listening (thread-safe).
+     * Unlike ToggleChatState() it never aborts speech that started in the meantime.
+     */
+    void EndConversationIfListening();
+
     void Reboot();
     void WakeWordInvoke(const std::string& wake_word);
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
