@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <cstdlib>
+#include <cstring>
 
 #include "mcp_server.h"
 #include "net_util.h"
@@ -237,6 +239,162 @@ static const NewsFeed kFeeds[] = {
     {"law", "Pháp luật", "https://vnexpress.net/rss/phap-luat.rss"},
 };
 
+
+// ------------------------------------------------------------- VNAppMob (gold, exchange rates)
+// Public API https://vapi.vnappmob.com : gold prices of SJC / DOJI / PNJ and bank exchange rates.
+// Each scope needs a free key that the API hands out at /api/request_api_key?scope=<scope>
+// and that expires after 15 days. The device asks for one itself, keeps it in NVS and asks
+// again after 12 days or when the API answers 401/403.
+
+static std::string ExtractKey(const std::string& body) {
+    // The answer format of request_api_key is not documented: accept {"results": "<key>"},
+    // any long string field of a JSON object, or a bare string.
+    cJSON* root = cJSON_Parse(body.c_str());
+    std::string key;
+    if (root) {
+        if (cJSON_IsString(root) && root->valuestring) key = root->valuestring;
+        cJSON* r = cJSON_IsObject(root) ? cJSON_GetObjectItem(root, "results") : nullptr;
+        if (cJSON_IsString(r) && r->valuestring) key = r->valuestring;
+        if (key.empty() && cJSON_IsObject(root)) {
+            cJSON* it = nullptr;
+            cJSON_ArrayForEach(it, root) {
+                if (cJSON_IsString(it) && it->valuestring && strlen(it->valuestring) >= 20 &&
+                    strchr(it->valuestring, ' ') == nullptr) {
+                    key = it->valuestring;
+                    break;
+                }
+            }
+        }
+        cJSON_Delete(root);
+    } else {
+        key = body;
+    }
+    while (!key.empty() && (key.back() == '\n' || key.back() == '\r' || key.back() == ' ' || key.back() == '"')) key.pop_back();
+    while (!key.empty() && (key.front() == '"' || key.front() == ' ')) key.erase(0, 1);
+    if (key.size() < 10 || key.size() > 1500 || key.find_first_of(" {}<>") != std::string::npos) return "";
+    return key;
+}
+
+static std::string VnAppMobKey(const char* scope, bool force_new) {
+    std::string nvs_key = std::string("k_") + scope;        // "k_gold", "k_exchange_rate"
+    std::string nvs_time = std::string("t_") + scope;
+    if (nvs_key.size() > 15) nvs_key.resize(15);              // NVS key names: 15 chars max
+    if (nvs_time.size() > 15) nvs_time.resize(15);
+    time_t now = time(nullptr);
+    if (!force_new) {
+        Settings s("vnappmob", false);
+        std::string k = s.GetString(nvs_key, "");
+        int32_t t = s.GetInt(nvs_time, 0);
+        bool fresh = now < 1700000000 || (t > 0 && now - t < 12 * 24 * 3600);
+        if (!k.empty() && fresh) return k;
+    }
+    std::string body, err;
+    if (!zero::HttpGetText(std::string("https://api.vnappmob.com/api/request_api_key?scope=") + scope, body, err)) {
+        ESP_LOGW(TAG, "VNAppMob key (%s) request failed: %s", scope, err.c_str());
+        return "";
+    }
+    std::string k = ExtractKey(body);
+    if (k.empty()) {
+        ESP_LOGW(TAG, "VNAppMob key (%s): unexpected answer: %.120s", scope, body.c_str());
+        return "";
+    }
+    Settings s("vnappmob", true);
+    s.SetString(nvs_key, k);
+    s.SetInt(nvs_time, (int32_t)now);
+    ESP_LOGI(TAG, "VNAppMob key (%s) renewed", scope);
+    return k;
+}
+
+// GET a VNAppMob endpoint and parse its JSON. Caller owns the result (cJSON_Delete).
+static cJSON* VnAppMobGet(const char* scope, const std::string& path, std::string& error) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        std::string key = VnAppMobKey(scope, attempt > 0);
+        if (key.empty()) {
+            error = "không xin được khoá API";
+            return nullptr;
+        }
+        std::string body;
+        int code = 0;
+        bool ok = zero::HttpGetText("https://api.vnappmob.com" + path, body, error,
+                                    {{"Authorization", "Bearer " + key}, {"Accept", "application/json"}}, &code);
+        if (!ok && (code == 401 || code == 403) && attempt == 0) {
+            ESP_LOGW(TAG, "VNAppMob %s -> %d, renewing the key", path.c_str(), code);
+            continue;
+        }
+        if (!ok) {
+            ESP_LOGW(TAG, "VNAppMob %s: %s", path.c_str(), error.c_str());
+            return nullptr;
+        }
+        cJSON* root = cJSON_Parse(body.c_str());
+        if (!root) error = "dữ liệu không đọc được";
+        return root;
+    }
+    return nullptr;
+}
+
+static double JNum(cJSON* o, const char* key) {
+    cJSON* v = cJSON_GetObjectItem(o, key);
+    if (cJSON_IsNumber(v)) return v->valuedouble;
+    if (cJSON_IsString(v) && v->valuestring) return atof(v->valuestring);
+    return 0;
+}
+
+// Gold prices, unified as {brand, type, region, buy, sell}
+static cJSON* GoldFromVnAppMob(const std::string& brand_filter, std::string& error) {
+    struct Field { const char* buy; const char* sell; const char* type; const char* region; };
+    static const Field kSjc[] = {
+        {"buy_1l", "sell_1l", "Vàng miếng SJC 1 lượng", ""},
+        {"buy_1c", "sell_1c", "Vàng miếng SJC 1 chỉ", ""},
+        {"buy_nhan1c", "sell_nhan1c", "Nhẫn SJC 1 chỉ", ""},
+        {"buy_trangsuc49", "sell_trangsuc49", "Trang sức 99,99", ""},
+    };
+    static const Field kRegional[] = {
+        {"buy_hcm", "sell_hcm", "", "TP.HCM"},
+        {"buy_hn", "sell_hn", "", "Hà Nội"},
+    };
+    struct Brand { const char* key; const char* name; const Field* f; int n; };
+    static const Brand kBrands[] = {
+        {"sjc", "SJC", kSjc, 4},
+        {"doji", "DOJI", kRegional, 2},
+        {"pnj", "PNJ", kRegional, 2},
+    };
+    cJSON* items = cJSON_CreateArray();
+    for (const auto& b : kBrands) {
+        if (!brand_filter.empty() && brand_filter != "all" && brand_filter != b.key) continue;
+        std::string err;
+        cJSON* root = VnAppMobGet("gold", std::string("/api/v2/gold/") + b.key, err);
+        if (!root) {
+            error = err;
+            continue;
+        }
+        cJSON* res = cJSON_GetObjectItem(root, "results");
+        // Newest entry: the API returns a list; take the last element if several
+        cJSON* row = nullptr;
+        if (cJSON_IsArray(res) && cJSON_GetArraySize(res) > 0) row = cJSON_GetArrayItem(res, cJSON_GetArraySize(res) - 1);
+        else if (cJSON_IsObject(res)) row = res;
+        if (row) {
+            for (int i = 0; i < b.n; i++) {
+                double buy = JNum(row, b.f[i].buy), sell = JNum(row, b.f[i].sell);
+                if (buy <= 0 && sell <= 0) continue;
+                cJSON* o = cJSON_CreateObject();
+                cJSON_AddStringToObject(o, "brand", b.name);
+                if (b.f[i].type[0]) cJSON_AddStringToObject(o, "type", b.f[i].type);
+                if (b.f[i].region[0]) cJSON_AddStringToObject(o, "region", b.f[i].region);
+                if (buy > 0) cJSON_AddNumberToObject(o, "buy", buy);
+                if (sell > 0) cJSON_AddNumberToObject(o, "sell", sell);
+                cJSON_AddItemToArray(items, o);
+            }
+        }
+        cJSON_Delete(root);
+    }
+    if (cJSON_GetArraySize(items) == 0) {
+        cJSON_Delete(items);
+        if (error.empty()) error = "không có dữ liệu";
+        return nullptr;
+    }
+    return items;
+}
+
 // ------------------------------------------------------------- MCP tools
 
 void InfoServices::RegisterTools() {
@@ -278,87 +436,84 @@ void InfoServices::RegisterTools() {
         });
 
     mcp.AddTool("self.finance.gold_price",
-        "Giá vàng SJC HÔM NAY lấy trực tiếp từ website Công ty Vàng bạc Đá quý Sài Gòn (sjc.com.vn).\n"
-        "Dùng khi người dùng hỏi giá vàng, vàng miếng SJC, vàng nhẫn. Đơn vị: đồng/lượng.\n"
+        "Giá vàng HÔM NAY của SJC, DOJI và PNJ (nguồn: API công khai VNAppMob, tổng hợp từ website các hãng).\n"
+        "Dùng khi người dùng hỏi giá vàng, vàng miếng SJC, vàng nhẫn, giá vàng DOJI/PNJ.\n"
+        "Số liệu là đồng (VND); thường là giá một lượng, riêng loại ghi '1 chỉ' là giá một chỉ. Nếu con số\n"
+        "nhỏ bất thường (vd. vài trăm nghìn) thì có thể đơn vị là nghìn đồng: nói rõ là chưa chắc đơn vị.\n"
         "Đọc giá theo kiểu tự nhiên, ví dụ 148500000 -> 'một trăm bốn mươi tám triệu rưỡi'.\n"
-        "Chỉ đọc số liệu nhận được, KHÔNG tự đoán giá nếu tool lỗi. Nói rõ nguồn là SJC.\n"
+        "Chỉ đọc số liệu nhận được, KHÔNG tự đoán giá nếu tool lỗi. Nói rõ tên hãng.\n"
         "Args:\n"
-        "  branch: khu vực, mặc định 'Hồ Chí Minh' (có thể 'Hà Nội', 'Đà Nẵng'...)",
-        PropertyList({Property("branch", kPropertyTypeString, "Hồ Chí Minh")}),
+        "  brand: sjc (mặc định), doji, pnj, hoặc all (cả ba)",
+        PropertyList({Property("brand", kPropertyTypeString, "sjc")}),
         [](const PropertyList& p) -> ReturnValue {
-            time_t now = time(nullptr);
-            struct tm t;
-            localtime_r(&now, &t);
-            char date[32];
-            snprintf(date, sizeof(date), "%02d/%02d/%04d", t.tm_mday, t.tm_mon + 1, t.tm_year + 1900);
-            std::string body, err;
-            std::string form = std::string("method=GetSJCGoldPriceByDate&toDate=") + zero::UrlEncode(date);
-            if (!zero::HttpPostForm("https://sjc.com.vn/GoldPrice/Services/PriceService.ashx", form,
-                                    "https://sjc.com.vn/", body, err)) {
-                ESP_LOGW(TAG, "SJC fetch failed: %s", err.c_str());
-                return "{\"success\": false, \"message\": \"Không lấy được giá vàng từ SJC\"}";
+            std::string brand = p["brand"].value<std::string>();
+            for (auto& c : brand) c = (char)tolower((unsigned char)c);
+            if (brand != "sjc" && brand != "doji" && brand != "pnj" && brand != "all") brand = "sjc";
+            std::string err;
+            cJSON* items = GoldFromVnAppMob(brand, err);
+            if (!items && brand != "all") items = GoldFromVnAppMob("all", err);  // other brands as fallback
+            if (!items) {
+                ESP_LOGW(TAG, "Gold price failed: %s", err.c_str());
+                return "{\"success\": false, \"message\": \"Không lấy được giá vàng: " + err + "\"}";
             }
-            cJSON* root = cJSON_Parse(body.c_str());
-            body.clear();
-            body.shrink_to_fit();
-            cJSON* data = root ? cJSON_GetObjectItem(root, "data") : nullptr;
-            if (!cJSON_IsArray(data) || cJSON_GetArraySize(data) == 0) {
-                ESP_LOGW(TAG, "SJC: unexpected response");
-                if (root) cJSON_Delete(root);
-                return "{\"success\": false, \"message\": \"SJC chưa có dữ liệu giá hôm nay\"}";
-            }
-            std::string want = p["branch"].value<std::string>();
-            cJSON* items = cJSON_CreateArray();
-            for (int pass = 0; pass < 2 && cJSON_GetArraySize(items) == 0; pass++) {
-                cJSON* it;
-                cJSON_ArrayForEach(it, data) {
-                    if (cJSON_GetArraySize(items) >= 8) break;
-                    cJSON* type = cJSON_GetObjectItem(it, "TypeName");
-                    cJSON* branch = cJSON_GetObjectItem(it, "BranchName");
-                    cJSON* buy = cJSON_GetObjectItem(it, "BuyValue");
-                    cJSON* sell = cJSON_GetObjectItem(it, "SellValue");
-                    if (!cJSON_IsString(type) || !cJSON_IsNumber(buy) || !cJSON_IsNumber(sell)) continue;
-                    std::string b = cJSON_IsString(branch) ? branch->valuestring : "";
-                    // pass 0: only the requested branch; pass 1: anything
-                    if (pass == 0 && !want.empty() && b.find(want) == std::string::npos) continue;
-                    cJSON* o = cJSON_CreateObject();
-                    cJSON_AddStringToObject(o, "type", type->valuestring);
-                    cJSON_AddStringToObject(o, "branch", b.c_str());
-                    cJSON_AddNumberToObject(o, "buy_vnd_per_luong", buy->valuedouble);
-                    cJSON_AddNumberToObject(o, "sell_vnd_per_luong", sell->valuedouble);
-                    cJSON_AddItemToArray(items, o);
-                }
-            }
-            cJSON_Delete(root);
             cJSON* out = cJSON_CreateObject();
-            cJSON_AddStringToObject(out, "source", "SJC (sjc.com.vn)");
-            cJSON_AddStringToObject(out, "date", date);
+            cJSON_AddStringToObject(out, "source", "VNAppMob (giá công bố của SJC/DOJI/PNJ)");
+            cJSON_AddStringToObject(out, "unit", "VND");
             cJSON_AddItemToObject(out, "prices", items);
             return out;
         });
 
     mcp.AddTool("self.finance.exchange_rate",
-        "Tỷ giá ngoại tệ HÔM NAY của ngân hàng Vietcombank (portal.vietcombank.com.vn).\n"
-        "Dùng khi người dùng hỏi tỷ giá đô la, giá USD, euro, yên Nhật, won, nhân dân tệ...\n"
-        "Trả về giá mua tiền mặt, mua chuyển khoản và giá bán (đồng). Nói rõ nguồn là Vietcombank.\n"
+        "Tỷ giá ngoại tệ HÔM NAY của ngân hàng Vietcombank, và quy đổi ra tiền Việt.\n"
+        "Dùng khi người dùng hỏi tỷ giá, giá đô, '1 đô bao nhiêu tiền Việt', '100 euro được bao nhiêu',\n"
+        "yên Nhật, won, nhân dân tệ, bảng Anh, đô Úc, đô Sing, baht...\n"
+        "Trả về giá mua tiền mặt, mua chuyển khoản, giá bán (đồng cho 1 đơn vị ngoại tệ) và, nếu có amount,\n"
+        "số tiền Việt quy đổi (vnd_if_sell_to_bank = đổi ngoại tệ lấy tiền Việt, theo giá mua chuyển khoản;\n"
+        "vnd_if_buy_from_bank = cần bao nhiêu tiền Việt để mua, theo giá bán). Nói rõ nguồn là Vietcombank.\n"
         "KHÔNG tự đoán tỷ giá nếu tool lỗi.\n"
         "Args:\n"
         "  currency: mã tiền tệ: USD (mặc định), EUR, JPY, KRW, CNY, GBP, AUD, SGD, THB...\n"
-        "            hoặc ALL để lấy các loại phổ biến",
-        PropertyList({Property("currency", kPropertyTypeString, "USD")}),
+        "            hoặc ALL để lấy các loại phổ biến\n"
+        "  amount: số lượng ngoại tệ cần quy đổi (vd. 1, 100). 0 = chỉ báo tỷ giá",
+        PropertyList({Property("currency", kPropertyTypeString, "USD"), Property("amount", kPropertyTypeInteger, 0, 0, 100000000)}),
         [](const PropertyList& p) -> ReturnValue {
-            std::string body, err;
-            if (!zero::HttpGetText("https://portal.vietcombank.com.vn/Usercontrols/TVPortal.TyGia/pXML.aspx",
-                                   body, err)) {
-                ESP_LOGW(TAG, "VCB fetch failed: %s", err.c_str());
-                return "{\"success\": false, \"message\": \"Không lấy được tỷ giá từ Vietcombank\"}";
-            }
-            std::string when;
-            auto rates = zero::ParseVcbXml(body, &when);
-            body.clear();
-            body.shrink_to_fit();
             std::string want = p["currency"].value<std::string>();
             for (auto& c : want) c = (char)toupper((unsigned char)c);
+            const double amount = p["amount"].value<int>();
+            std::vector<zero::ExRate> rates;
+            std::string when, source = "Vietcombank";
+            std::string body, err;
+            if (zero::HttpGetText("https://portal.vietcombank.com.vn/Usercontrols/TVPortal.TyGia/pXML.aspx",
+                                  body, err)) {
+                rates = zero::ParseVcbXml(body, &when);
+            } else {
+                ESP_LOGW(TAG, "VCB fetch failed: %s", err.c_str());
+            }
+            body.clear();
+            body.shrink_to_fit();
+            if (rates.empty()) {
+                // Fallback: the same Vietcombank rates through VNAppMob
+                cJSON* root = VnAppMobGet("exchange_rate", "/api/v2/exchange_rate/vcb", err);
+                cJSON* res = root ? cJSON_GetObjectItem(root, "results") : nullptr;
+                cJSON* it = nullptr;
+                if (cJSON_IsArray(res)) {
+                    cJSON_ArrayForEach(it, res) {
+                        cJSON* cur = cJSON_GetObjectItem(it, "currency");
+                        if (!cJSON_IsString(cur) || !cur->valuestring) continue;
+                        zero::ExRate r;
+                        r.code = cur->valuestring;
+                        r.buy_cash = JNum(it, "buy_cash");
+                        r.buy_transfer = JNum(it, "buy_transfer");
+                        r.sell = JNum(it, "sell");
+                        rates.push_back(r);
+                    }
+                }
+                if (root) cJSON_Delete(root);
+                source = "Vietcombank (qua VNAppMob)";
+            }
+            if (rates.empty()) {
+                return "{\"success\": false, \"message\": \"Không lấy được tỷ giá Vietcombank\"}";
+            }
             static const char* kCommon[] = {"USD", "EUR", "JPY", "KRW", "CNY", "GBP", "AUD", "SGD"};
             cJSON* items = cJSON_CreateArray();
             for (const auto& r : rates) {
@@ -371,10 +526,16 @@ void InfoServices::RegisterTools() {
                 if (!take) continue;
                 cJSON* o = cJSON_CreateObject();
                 cJSON_AddStringToObject(o, "currency", r.code.c_str());
-                cJSON_AddStringToObject(o, "name", r.name.c_str());
+                if (!r.name.empty()) cJSON_AddStringToObject(o, "name", r.name.c_str());
                 if (r.buy_cash > 0) cJSON_AddNumberToObject(o, "buy_cash_vnd", r.buy_cash);
                 if (r.buy_transfer > 0) cJSON_AddNumberToObject(o, "buy_transfer_vnd", r.buy_transfer);
                 if (r.sell > 0) cJSON_AddNumberToObject(o, "sell_vnd", r.sell);
+                if (amount > 0) {
+                    cJSON_AddNumberToObject(o, "amount", amount);
+                    double buy = r.buy_transfer > 0 ? r.buy_transfer : r.buy_cash;
+                    if (buy > 0) cJSON_AddNumberToObject(o, "vnd_if_sell_to_bank", std::round(amount * buy));
+                    if (r.sell > 0) cJSON_AddNumberToObject(o, "vnd_if_buy_from_bank", std::round(amount * r.sell));
+                }
                 cJSON_AddItemToArray(items, o);
             }
             if (cJSON_GetArraySize(items) == 0) {
@@ -382,8 +543,8 @@ void InfoServices::RegisterTools() {
                 return "{\"success\": false, \"message\": \"Vietcombank không niêm yết loại tiền này\"}";
             }
             cJSON* out = cJSON_CreateObject();
-            cJSON_AddStringToObject(out, "source", "Vietcombank");
-            cJSON_AddStringToObject(out, "updated", when.c_str());
+            cJSON_AddStringToObject(out, "source", source.c_str());
+            if (!when.empty()) cJSON_AddStringToObject(out, "updated", when.c_str());
             cJSON_AddItemToObject(out, "rates", items);
             return out;
         });
