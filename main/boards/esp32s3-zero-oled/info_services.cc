@@ -114,11 +114,13 @@ bool InfoServices::ResolveLocation() {
         }
     }
     if (!location_ok_) {
-        ESP_LOGW(TAG, "Location unknown, using Hà Nội");
+        // Use Hà Nội for now but keep location_ok_ false, so the next refresh tries again
+        // (the network may simply not have been ready yet).
+        ESP_LOGW(TAG, "Location unknown, using Hà Nội for now");
         lat_ = 21.0285f;
         lon_ = 105.8542f;
         city_ = "Hà Nội";
-        location_ok_ = true;
+        return false;
     }
     return true;
 }

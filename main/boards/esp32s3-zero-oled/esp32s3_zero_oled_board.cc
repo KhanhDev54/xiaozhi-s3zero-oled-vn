@@ -31,6 +31,7 @@ private:
     esp_lcd_panel_io_handle_t panel_io_ = nullptr;
     esp_lcd_panel_handle_t panel_ = nullptr;
     Display* display_ = nullptr;
+    bool oled_ok_ = false;
     Button boot_button_;
     Button volume_up_button_;
     Button volume_down_button_;
@@ -101,6 +102,7 @@ private:
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
 
         display_ = new OledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+        oled_ok_ = true;
     }
 
     void InitializeButtons() {
@@ -166,7 +168,8 @@ private:
         RadioPlayer::GetInstance().RegisterTools();
 #if DISPLAY_HEIGHT == 64
         // Màn hình chờ: giờ to, ngày, âm lịch, thời tiết
-        IdleScreen::GetInstance().Start(display_, panel_io_);
+        // Only with a working OLED: on NoDisplay LVGL is not running
+        if (oled_ok_) IdleScreen::GetInstance().Start(display_, panel_io_);
 #endif
     }
 
