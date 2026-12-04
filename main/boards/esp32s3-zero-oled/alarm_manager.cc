@@ -16,6 +16,7 @@
 #include "mcp_server.h"
 #include "settings.h"
 #include "lunar_calendar.h"
+#include "radio_player.h"
 
 #define TAG "AlarmManager"
 
@@ -156,6 +157,8 @@ void AlarmManager::StopRinging() {
 
 void AlarmManager::Ring(const std::string& title, const std::string& label) {
     ESP_LOGI(TAG, "Ring: %s %s", title.c_str(), label.c_str());
+    // The radio writes straight to the speaker: stop it so the alarm is heard clearly
+    if (RadioPlayer::GetInstance().IsPlaying()) RadioPlayer::GetInstance().Stop();
     ringing_ = true;
     ring_seconds_ = 0;
     // Wake the screen up

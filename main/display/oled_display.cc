@@ -155,6 +155,9 @@ void OledDisplay::SetChatMessage(const char* role, const char* content) {
     if (chat_message_label_ == nullptr) {
         return;
     }
+    if (content == nullptr) {
+        content = "";  // std::string(nullptr) would crash below
+    }
 
     // Replace all newlines with spaces
     std::string content_str = content;

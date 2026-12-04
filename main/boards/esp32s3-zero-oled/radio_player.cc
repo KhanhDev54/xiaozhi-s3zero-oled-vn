@@ -78,6 +78,12 @@ bool RadioPlayer::Play(const std::string& station_key) {
 bool RadioPlayer::PlayUrl(const std::string& url, const std::string& name, const std::string& codec_hint) {
     if (url.empty()) return false;
     Stop();
+    if (task_running_) {
+        // The old stream is stuck in a network read: starting a second task now would leave
+        // two decoders running (and both would ignore stop_requested_ once it is reset).
+        ESP_LOGW(TAG, "Previous stream has not stopped yet, not starting %s", name.c_str());
+        return false;
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         url_ = url;
@@ -241,6 +247,11 @@ void RadioPlayer::Run() {
             if (loc.empty()) loc = http->GetResponseHeader("location");
             http->Close();
             if (loc.empty()) break;
+            if (loc[0] == '/') {  // relative: keep scheme://host
+                size_t p = url.find("://");
+                size_t h = p == std::string::npos ? std::string::npos : url.find('/', p + 3);
+                loc = (h == std::string::npos ? url : url.substr(0, h)) + loc;
+            }
             ESP_LOGI(TAG, "Redirect -> %s", loc.c_str());
             url = loc;
             continue;
@@ -484,6 +495,18 @@ static bool RbGet(std::string& host_cache, const std::string& path, std::string&
     return false;
 }
 
+static bool IsPlaylistUrl(const std::string& u) {
+    std::string l;
+    for (char c : u) l += (char)tolower((unsigned char)c);
+    size_t q = l.find('?');
+    if (q != std::string::npos) l.resize(q);
+    auto ends = [&l](const char* ext) {
+        size_t n = strlen(ext);
+        return l.size() >= n && l.compare(l.size() - n, n, ext) == 0;
+    };
+    return ends(".m3u") || ends(".m3u8") || ends(".pls") || ends(".asx") || ends(".xspf");
+}
+
 static std::string JStr(cJSON* o, const char* key) {
     cJSON* v = cJSON_GetObjectItem(o, key);
     return cJSON_IsString(v) && v->valuestring ? v->valuestring : "";
@@ -538,9 +561,12 @@ bool RadioPlayer::SearchStations(const std::string& query, bool vietnam_only, st
                 for (auto& c : s.codec) c = (char)toupper((unsigned char)c);
                 if (s.codec != "MP3" && s.codec != "AAC" && s.codec != "AAC+") continue;
                 if (JInt(it, "hls") != 0 || JInt(it, "lastcheckok") != 1) continue;
-                s.url = JStr(it, "url_resolved");
-                if (s.url.empty()) s.url = JStr(it, "url");
-                if (s.url.empty() || s.url.find(".m3u8") != std::string::npos) continue;
+                // Prefer the station's own URL: url_resolved is cached by the directory and can
+                // hold an expired token (seen with zeno.fm), while the original URL redirects to
+                // a fresh one. Playlists (.m3u/.pls) need the resolved stream URL instead.
+                s.url = JStr(it, "url");
+                if (s.url.empty() || IsPlaylistUrl(s.url)) s.url = JStr(it, "url_resolved");
+                if (s.url.empty() || IsPlaylistUrl(s.url)) continue;
                 s.bitrate = JInt(it, "bitrate");
                 if (s.bitrate > 320) continue;
                 s.uuid = JStr(it, "stationuuid");
@@ -673,21 +699,15 @@ void RadioPlayer::RegisterTools() {
                 }
                 pick = found[0];
             }
-            // Courtesy click count for the directory (also returns the current stream URL)
+            // Courtesy click count for the directory. Its answer is not used: the URL it returns
+            // may be the cached one with an expired token.
             if (!pick.uuid.empty()) {
                 std::string body, err, host;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     host = api_host_;
                 }
-                if (!host.empty() && zero::HttpGetText("https://" + host + "/json/url/" + pick.uuid, body, err)) {
-                    cJSON* o = cJSON_Parse(body.c_str());
-                    std::string u = o ? JStr(o, "url") : "";
-                    cJSON_Delete(o);
-                    if (!u.empty() && u.find(".m3u") == std::string::npos && u.find(".pls") == std::string::npos) {
-                        pick.url = u;
-                    }
-                }
+                if (!host.empty()) zero::HttpGetText("https://" + host + "/json/url/" + pick.uuid, body, err);
             }
             if (!PlayUrl(pick.url, pick.name, pick.codec)) {
                 return "{\"success\": false, \"message\": \"Không mở được đài.\"}";
