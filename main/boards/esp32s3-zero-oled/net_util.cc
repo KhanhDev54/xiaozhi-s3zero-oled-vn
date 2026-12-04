@@ -13,6 +13,12 @@
 namespace zero {
 
 bool HttpGetText(const std::string& start_url, std::string& body, std::string& error) {
+    return HttpGetText(start_url, body, error, {}, nullptr);
+}
+
+bool HttpGetText(const std::string& start_url, std::string& body, std::string& error,
+                 const std::vector<std::pair<std::string, std::string>>& headers, int* status_out) {
+    if (status_out) *status_out = 0;
     auto network = Board::GetInstance().GetNetwork();
     if (network == nullptr) {
         error = "no network";
@@ -24,6 +30,7 @@ bool HttpGetText(const std::string& start_url, std::string& body, std::string& e
     for (int hop = 0; hop < 4; hop++) {
         http = network->CreateHttp(0);
         http->SetHeader("User-Agent", "Mozilla/5.0 (xiaozhi-s3zero-oled-vn)");
+        for (const auto& h : headers) http->SetHeader(h.first, h.second);
         if (auto opened = http->Open("GET", url); !opened) {
             error = "open failed: " + opened.error().ToString();
             return false;
@@ -50,6 +57,7 @@ bool HttpGetText(const std::string& start_url, std::string& body, std::string& e
         }
         break;
     }
+    if (status_out) *status_out = code;
     if (code != 200) {
         error = "HTTP " + std::to_string(code);
         http->Close();

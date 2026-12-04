@@ -39,7 +39,7 @@ Dựa trên bản gốc [78/xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) 
 | 🌤️ Thời tiết | Open-Meteo (không cần key): hiện tại + 3 ngày tới, chất lượng không khí |
 | 📰 Tin tức | Đọc tin mới nhất, thể thao, thế giới… từ RSS VnExpress |
 | 📻 Radio VOV | VOV1, VOV2, VOV3, VOV5, VOV Giao thông HN/HCM, VOV Mekong |
-| 🪙 Giá vàng SJC | Lấy từ website SJC (sjc.com.vn), đồng/lượng |
+| 🪙 Giá vàng SJC, DOJI, PNJ | Qua API công khai VNAppMob, đồng |
 | 💱 Tỷ giá Vietcombank | USD, EUR, JPY, KRW, CNY… mua tiền mặt / chuyển khoản / bán |
 | 💡 Đèn GPIO12 | Bật/tắt bằng giọng nói |
 
@@ -160,13 +160,16 @@ Hỏi: *"Thời tiết hôm nay thế nào?"*, *"Ngày mai có mưa không?"*, *
 
 ### Giá vàng & tỷ giá
 
-Hỏi: *"Giá vàng hôm nay bao nhiêu?"*, *"Giá vàng SJC ở Hà Nội"*, *"Tỷ giá đô hôm nay"*, *"Tỷ giá euro"*.
+Hỏi: *"Giá vàng hôm nay bao nhiêu?"*, *"Giá vàng DOJI"*, *"Tỷ giá đô hôm nay"*, *"1 đô bao nhiêu tiền Việt?"*, *"100 euro được bao nhiêu?"*.
 
-- **Giá vàng**: lấy từ website của **Công ty Vàng bạc Đá quý Sài Gòn (SJC)**, đơn vị đồng/lượng,
-  mặc định khu vực Hồ Chí Minh.
-- **Tỷ giá**: lấy từ bảng tỷ giá công khai của **Vietcombank** (mua tiền mặt, mua chuyển khoản, bán).
-- Đây là dữ liệu trên website của SJC và Vietcombank, **không phải API chính thức có tài liệu**;
-  nếu họ đổi website thì tính năng có thể ngừng chạy cho tới khi firmware được cập nhật.
+- **Giá vàng**: SJC, DOJI, PNJ qua API công khai **VNAppMob** (https://vapi.vnappmob.com).
+  API cần khoá miễn phí có hạn 15 ngày; mạch tự xin khoá, lưu lại và tự xin lại khi hết hạn.
+  Website SJC chặn thiết bị (lỗi 403) nên không gọi trực tiếp nữa.
+- **Tỷ giá**: bảng tỷ giá công khai của **Vietcombank** (mua tiền mặt, mua chuyển khoản, bán),
+  kèm quy đổi ra tiền Việt khi hỏi một số tiền cụ thể. Nếu trang Vietcombank lỗi thì lấy
+  cùng bảng Vietcombank qua VNAppMob.
+- Đây là dữ liệu từ dịch vụ bên thứ ba và website ngân hàng, **không có cam kết hoạt động**;
+  nếu họ thay đổi thì tính năng có thể ngừng chạy cho tới khi firmware được cập nhật.
 - Chỉ để tham khảo, không dùng thay cho bảng giá tại quầy.
 
 ### Tin tức
