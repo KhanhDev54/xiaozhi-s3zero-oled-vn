@@ -1,0 +1,25 @@
+name: Diag VOV TLS (temporary)
+on:
+  push:
+    branches: [claude/project-thread-7h4qfn]
+    paths: [".github/workflows/diag-tls.yml"]
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: TLS versions and ciphers
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq nmap >/dev/null
+          H=stream.vovmedia.vn
+          for v in -tls1_2 -tls1_3; do echo "=== openssl $v"; timeout 20 openssl s_client -connect $H:443 -servername $H $v </dev/null 2>&1 | grep -E "Protocol|Cipher|Server public key|Peer signature|Verify return|alert|error|subject=|issuer=" | head -20; done
+          echo "=== cert chain"; timeout 20 openssl s_client -connect $H:443 -servername $H -showcerts </dev/null 2>/dev/null | grep -E "^ *[0-9] s:|^ *i:|a:PKEY|v:NotBefore" | head -20
+          echo "=== nmap ciphers"; timeout 120 nmap --script ssl-enum-ciphers -p 443 $H | head -80
+          echo "=== curl"; timeout 20 curl -sv -o /dev/null -r 0-2000 --max-time 10 https://$H/vov-1 2>&1 | grep -E "^< |SSL connection|ALPN" | head -20
+      - name: Other VOV streams in Radio Browser
+        run: |
+          curl -s "https://de1.api.radio-browser.info/json/stations/search?name=VOV&limit=60" | python3 -c "
+          import json,sys
+          for s in json.load(sys.stdin): print(s['name'],'|',s['codec'],s['bitrate'],'| ok',s['lastcheckok'],'hls',s['hls'],'|',s['url'],'|',s['url_resolved'])"
