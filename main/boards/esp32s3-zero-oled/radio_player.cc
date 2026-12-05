@@ -4,8 +4,11 @@
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <freertos/stream_buffer.h>
+#include <esp_heap_caps.h>
 #include <esp_timer.h>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -28,15 +31,18 @@ struct Station {
     const char* url;
 };
 
-// VOV public streams (AAC). Same list as the ES3C28P firmware.
+// VOV live channels. stream.vovmedia.vn (the old source) only accepts TLS 1.3 with the
+// post-quantum X25519MLKEM768 key exchange, which mbedTLS on the ESP32 cannot do. The VOV
+// HLS server str.vov.gov.vn serves the same channels as 10 s AAC (ADTS) segments over
+// TLS 1.2: play those through HlsFeeder below.
 static const Station kStations[] = {
-    {"VOV1", "VOV1 Thời sự", "https://stream.vovmedia.vn/vov-1"},
-    {"VOV2", "VOV2 Văn hóa", "https://stream.vovmedia.vn/vov-2"},
-    {"VOV3", "VOV3 Âm nhạc", "https://stream.vovmedia.vn/vov-3"},
-    {"VOV5", "VOV5 Đối ngoại", "https://stream.vovmedia.vn/vov5"},
-    {"VOV_GT_HN", "VOV Giao thông HN", "https://stream.vovmedia.vn/vovgt-hn"},
-    {"VOV_GT_HCM", "VOV Giao thông HCM", "https://stream.vovmedia.vn/vovgt-hcm"},
-    {"VOV_MEKONG", "VOV Mekong FM", "https://stream.vovmedia.vn/vovmekong"},
+    {"VOV1", "VOV1 Thời sự", "https://str.vov.gov.vn/vovlive/vov1vov5Vietnamese.sdp_aac/playlist.m3u8"},
+    {"VOV2", "VOV2 Văn hóa", "https://str.vov.gov.vn/vovlive/vov2.sdp_aac/playlist.m3u8"},
+    {"VOV3", "VOV3 Âm nhạc", "https://str.vov.gov.vn/vovlive/vov3.sdp_aac/playlist.m3u8"},
+    {"VOV5", "VOV5 Đối ngoại", "https://str.vov.gov.vn/vovlive/vov5.sdp_aac/playlist.m3u8"},
+    {"VOV_GT_HN", "VOV Giao thông HN", "https://str.vov.gov.vn/vovlive/vovGTHN.sdp_aac/playlist.m3u8"},
+    {"VOV_GT_HCM", "VOV Giao thông HCM", "https://str.vov.gov.vn/vovlive/vovGTHCM.sdp_aac/playlist.m3u8"},
+    {"VOV_MEKONG", "VOV Mekong FM", "https://str.vov.gov.vn/vovlive/vovgtMeKong.sdp_aac/playlist.m3u8"},
 };
 
 static const Station* FindStation(const std::string& key) {
@@ -176,6 +182,207 @@ static size_t Id3Length(const std::vector<uint8_t>& b) {
                  ((size_t)(b[8] & 0x7F) << 7) | (size_t)(b[9] & 0x7F));
 }
 
+
+// ---------------------------------------------------------------------------
+// HLS live playlist -> continuous byte stream. A small task downloads the segments into a
+// ring buffer in PSRAM while the radio task decodes, so the TLS handshake for each new
+// segment (1-3 s on this board) does not interrupt the sound. Supports "packed audio"
+// segments (ID3 + ADTS AAC or MP3), as served by str.vov.gov.vn; not MPEG-TS.
+
+static std::string ResolveUrl(const std::string& base, const std::string& ref) {
+    if (ref.rfind("http://", 0) == 0 || ref.rfind("https://", 0) == 0) return ref;
+    size_t p = base.find("://");
+    size_t host_end = p == std::string::npos ? std::string::npos : base.find('/', p + 3);
+    if (!ref.empty() && ref[0] == '/') {
+        return (host_end == std::string::npos ? base : base.substr(0, host_end)) + ref;
+    }
+    std::string b = base.substr(0, base.find('?'));
+    size_t slash = b.rfind('/');
+    if (slash == std::string::npos || (host_end != std::string::npos && slash < host_end)) return b + "/" + ref;
+    return b.substr(0, slash + 1) + ref;
+}
+
+static std::vector<std::string> PlaylistLines(const std::string& body) {
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos < body.size()) {
+        size_t e = body.find('\n', pos);
+        if (e == std::string::npos) e = body.size();
+        std::string l = body.substr(pos, e - pos);
+        while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
+        if (!l.empty()) lines.push_back(l);
+        pos = e + 1;
+    }
+    return lines;
+}
+
+class HlsFeeder {
+public:
+    static std::shared_ptr<HlsFeeder> Start(const std::string& url) {
+        auto f = std::shared_ptr<HlsFeeder>(new HlsFeeder(url));
+        if (!f->Allocate()) return nullptr;
+        auto* holder = new std::shared_ptr<HlsFeeder>(f);
+        f->running_ = true;
+        if (xTaskCreate(TaskEntry, "radio_hls", 7168, holder, 4, nullptr) != pdPASS) {
+            f->running_ = false;
+            delete holder;
+            return nullptr;
+        }
+        return f;
+    }
+    ~HlsFeeder() {
+        if (sb_) vStreamBufferDelete(sb_);
+        if (storage_) heap_caps_free(storage_);
+    }
+    // >0 bytes read, 0 nothing yet (timeout), -1 the feed has ended
+    int Read(uint8_t* buf, size_t n, int timeout_ms) {
+        size_t got = xStreamBufferReceive(sb_, buf, n, pdMS_TO_TICKS(timeout_ms));
+        if (got > 0) return (int)got;
+        return (finished_ && xStreamBufferBytesAvailable(sb_) == 0) ? -1 : 0;
+    }
+    size_t Buffered() const { return xStreamBufferBytesAvailable(sb_); }
+    size_t Capacity() const { return capacity_; }
+    void Stop() { stop_ = true; }
+
+private:
+    explicit HlsFeeder(const std::string& url) : url_(url) {}
+
+    bool Allocate() {
+        for (size_t cap : {192 * 1024, 96 * 1024}) {
+            storage_ = (uint8_t*)heap_caps_malloc(cap + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (storage_) {
+                capacity_ = cap;
+                sb_ = xStreamBufferCreateStatic(cap, 1, storage_, &sb_struct_);
+                return sb_ != nullptr;
+            }
+        }
+        ESP_LOGE(TAG, "HLS: no memory for the buffer");
+        return false;
+    }
+
+    static void TaskEntry(void* arg) {
+        auto* holder = static_cast<std::shared_ptr<HlsFeeder>*>(arg);
+        (*holder)->Run();
+        (*holder)->finished_ = true;
+        (*holder)->running_ = false;
+        delete holder;  // may free the feeder if the player already let go of it
+        vTaskDelete(nullptr);
+    }
+
+    void Sleep(int ms) {
+        for (int t = 0; t < ms && !stop_; t += 100) vTaskDelay(pdMS_TO_TICKS(100));
+    }
+
+    // Download one segment into the ring buffer. Returns false on a network error.
+    bool FetchSegment(const std::string& url) {
+        auto network = Board::GetInstance().GetNetwork();
+        if (!network) return false;
+        auto http = network->CreateHttp(1);
+        http->SetHeader("User-Agent", "KenDev-Xiaozhi/1.0");
+        if (auto opened = http->Open("GET", url); !opened) {
+            ESP_LOGW(TAG, "HLS segment open failed: %s", opened.error().ToString().c_str());
+            return false;
+        }
+        auto status = http->GetStatusCode();
+        if (!status || *status != 200) {
+            ESP_LOGW(TAG, "HLS segment HTTP %d", status ? *status : -1);
+            http->Close();
+            return false;
+        }
+        std::vector<char> buf(4096);
+        bool ok = true;
+        while (!stop_) {
+            auto n = http->Read(buf.data(), buf.size());
+            if (!n) {
+                ok = false;
+                break;
+            }
+            if (*n == 0) break;
+            size_t off = 0;
+            while (off < (size_t)*n && !stop_) {
+                off += xStreamBufferSend(sb_, buf.data() + off, *n - off, pdMS_TO_TICKS(200));
+            }
+        }
+        http->Close();
+        return ok;
+    }
+
+    void Run() {
+        std::string media_url = url_;
+        int64_t last_seq = -1;
+        int failures = 0;
+        while (!stop_ && failures < 6) {
+            std::string body, err;
+            if (!zero::HttpGetText(media_url, body, err)) {
+                ESP_LOGW(TAG, "HLS playlist: %s", err.c_str());
+                failures++;
+                Sleep(2000);
+                continue;
+            }
+            auto lines = PlaylistLines(body);
+            body.clear();
+            // Master playlist: follow the first variant
+            bool is_master = false;
+            for (size_t i = 0; i < lines.size(); i++) {
+                if (lines[i].rfind("#EXT-X-STREAM-INF", 0) == 0) {
+                    for (size_t j = i + 1; j < lines.size(); j++) {
+                        if (lines[j][0] != '#') {
+                            media_url = ResolveUrl(media_url, lines[j]);
+                            is_master = true;
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+            if (is_master) {
+                ESP_LOGI(TAG, "HLS media playlist: %s", media_url.c_str());
+                continue;
+            }
+            int64_t seq = 0;
+            int target = 10;
+            std::vector<std::pair<int64_t, std::string>> segs;
+            for (const auto& l : lines) {
+                if (l.rfind("#EXT-X-MEDIA-SEQUENCE:", 0) == 0) seq = atoll(l.c_str() + 22);
+                else if (l.rfind("#EXT-X-TARGETDURATION:", 0) == 0) target = atoi(l.c_str() + 22);
+                else if (l[0] != '#') segs.push_back({seq++, ResolveUrl(media_url, l)});
+            }
+            if (segs.empty()) {
+                failures++;
+                Sleep(2000);
+                continue;
+            }
+            if (last_seq < 0) {
+                // Join near the live edge: the last two segments
+                last_seq = segs.size() > 2 ? segs[segs.size() - 3].first : segs.front().first - 1;
+            }
+            bool fetched = false;
+            for (const auto& sg : segs) {
+                if (stop_) break;
+                if (sg.first <= last_seq) continue;
+                if (FetchSegment(sg.second)) {
+                    failures = 0;
+                } else {
+                    failures++;
+                }
+                last_seq = sg.first;  // skip a broken segment rather than retry forever
+                fetched = true;
+            }
+            if (!fetched) Sleep(std::max(1, target / 2) * 1000);
+        }
+        if (failures >= 6) ESP_LOGE(TAG, "HLS: giving up after repeated errors");
+    }
+
+    std::string url_;
+    uint8_t* storage_ = nullptr;
+    size_t capacity_ = 0;
+    StreamBufferHandle_t sb_ = nullptr;
+    StaticStreamBuffer_t sb_struct_;
+    std::atomic<bool> stop_{false};
+    std::atomic<bool> finished_{false};
+    std::atomic<bool> running_{false};
+};
+
 void RadioPlayer::Run() {
     std::string url, name, hint;
     {
@@ -220,10 +427,24 @@ void RadioPlayer::Run() {
     ESP_LOGI(TAG, "Device idle, connecting to the stream");
     if (stop_requested_) return;
 
+    const bool hls = url.find(".m3u8") != std::string::npos;
     std::unique_ptr<Http> http;
+    std::shared_ptr<HlsFeeder> feeder;
     bool ok = false;
     std::string ctype;
-    for (int hop = 0; hop < 4 && !ok; hop++) {
+    if (hls) {
+        feeder = HlsFeeder::Start(url);
+        ok = feeder != nullptr;
+        // Pre-buffer ~3 s (or wait up to 20 s) so the first handshakes do not stutter
+        for (int i = 0; ok && i < 200 && !stop_requested_ && feeder->Buffered() < 96 * 1024; i++) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+        if (ok && feeder->Buffered() == 0) {
+            ESP_LOGE(TAG, "HLS: no data received");
+            ok = false;
+        }
+    }
+    for (int hop = 0; !hls && hop < 4 && !ok; hop++) {
         http = network->CreateHttp(1);
         http->SetHeader("Icy-MetaData", "0");
         http->SetHeader("User-Agent", "KenDev-Xiaozhi/1.0");
@@ -263,6 +484,7 @@ void RadioPlayer::Run() {
         ok = true;
     }
     if (!ok) {
+        if (feeder) feeder->Stop();
         app.Schedule([name]() {
             auto display = Board::GetInstance().GetDisplay();
             if (display) display->ShowNotification(("Không mở được: " + name).c_str(), 3000);
@@ -274,14 +496,33 @@ void RadioPlayer::Run() {
     StreamCodec kind = CodecFromText(ctype);
     if (kind == StreamCodec::kUnknown) kind = CodecFromText(hint);
 
+    // >0 bytes, 0 nothing yet (HLS buffer empty), -1 end of stream / error
+    auto read_some = [&](uint8_t* buf, size_t n) -> int {
+        if (feeder) return feeder->Read(buf, n, 500);
+        auto r = http->Read(reinterpret_cast<char*>(buf), n);
+        if (!r) {
+            ESP_LOGE(TAG, "Read failed: %s", r.error().ToString().c_str());
+            return -1;
+        }
+        return *r > 0 ? (int)*r : -1;
+    };
+    auto close_source = [&]() {
+        if (feeder) feeder->Stop();
+        if (http) http->Close();
+    };
+
     std::vector<uint8_t> acc;
     acc.reserve(8192);
     std::vector<uint8_t> in(2048);
     // Fill a little to detect the format if headers did not say, and to skip ID3
-    while (!stop_requested_ && acc.size() < 4096) {
-        auto n = http->Read(reinterpret_cast<char*>(in.data()), in.size());
-        if (!n || *n == 0) break;
-        acc.insert(acc.end(), in.begin(), in.begin() + *n);
+    for (int tries = 0; !stop_requested_ && acc.size() < 4096 && tries < 40;) {
+        int n = read_some(in.data(), in.size());
+        if (n < 0) break;
+        if (n == 0) {
+            tries++;
+            continue;
+        }
+        acc.insert(acc.end(), in.begin(), in.begin() + n);
     }
     size_t id3 = Id3Length(acc);
     if (id3 > 0 && id3 <= acc.size()) acc.erase(acc.begin(), acc.begin() + id3);
@@ -296,7 +537,7 @@ void RadioPlayer::Run() {
             auto display = Board::GetInstance().GetDisplay();
             if (display) display->ShowNotification("Định dạng đài không hỗ trợ", 3000);
         });
-        http->Close();
+        close_source();
         return;
     }
     const bool is_mp3 = kind == StreamCodec::kMp3;
@@ -313,7 +554,7 @@ void RadioPlayer::Run() {
     }
     if (oret != ESP_AUDIO_ERR_OK || dec == nullptr) {
         ESP_LOGE(TAG, "Decoder open failed (%d)", (int)oret);
-        http->Close();
+        close_source();
         return;
     }
     auto frame_len = is_mp3 ? Mp3FrameLength : AdtsFrameLength;
@@ -350,17 +591,14 @@ void RadioPlayer::Run() {
         }
 
         if (!first) {
-            auto n = http->Read(reinterpret_cast<char*>(in.data()), in.size());
-            if (!n) {
-                ESP_LOGE(TAG, "Read failed: %s", n.error().ToString().c_str());
-                break;
-            }
-            if (*n == 0) {
+            int n = read_some(in.data(), in.size());
+            if (n < 0) {
                 ESP_LOGW(TAG, "Stream ended");
                 break;
             }
-            acc.insert(acc.end(), in.begin(), in.begin() + *n);
-            total_bytes += *n;
+            if (n == 0) continue;  // HLS buffer empty: check the device state again
+            acc.insert(acc.end(), in.begin(), in.begin() + n);
+            total_bytes += n;
         }
         first = false;
         if (esp_timer_get_time() - last_report > 5000000) {
@@ -460,7 +698,7 @@ void RadioPlayer::Run() {
         if (acc.size() > 64 * 1024) acc.clear();  // garbage, start over
     }
 
-    http->Close();
+    close_source();
     if (is_mp3) esp_mp3_dec_close(dec);
     else esp_aac_dec_close(dec);
     ESP_LOGI(TAG, "Radio stopped (%u KB, %d frames decoded)", (unsigned)(total_bytes / 1024), frames_ok);

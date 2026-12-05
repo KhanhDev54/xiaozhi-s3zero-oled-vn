@@ -449,9 +449,28 @@ void InfoServices::RegisterTools() {
             std::string brand = p["brand"].value<std::string>();
             for (auto& c : brand) c = (char)tolower((unsigned char)c);
             if (brand != "sjc" && brand != "doji" && brand != "pnj" && brand != "all") brand = "sjc";
+            // Each HTTPS request costs ~3 s on this board: keep answers for 10 minutes
+            static std::mutex cache_mutex;
+            static std::string cache_brand, cache_json;
+            static int64_t cache_us = 0;
+            {
+                std::lock_guard<std::mutex> lock(cache_mutex);
+                if (cache_brand == brand && !cache_json.empty() &&
+                    esp_timer_get_time() - cache_us < 600LL * 1000000) {
+                    cJSON* cached = cJSON_Parse(cache_json.c_str());
+                    if (cached) return cached;
+                }
+            }
             std::string err;
             cJSON* items = GoldFromVnAppMob(brand, err);
-            if (!items && brand != "all") items = GoldFromVnAppMob("all", err);  // other brands as fallback
+            if (!items && brand != "all") {
+                // Only try the other brands when the requested one failed
+                for (const char* other : {"sjc", "doji", "pnj"}) {
+                    if (brand == other) continue;
+                    items = GoldFromVnAppMob(other, err);
+                    if (items) break;
+                }
+            }
             if (!items) {
                 ESP_LOGW(TAG, "Gold price failed: %s", err.c_str());
                 return "{\"success\": false, \"message\": \"Không lấy được giá vàng: " + err + "\"}";
@@ -460,6 +479,13 @@ void InfoServices::RegisterTools() {
             cJSON_AddStringToObject(out, "source", "VNAppMob (giá công bố của SJC/DOJI/PNJ)");
             cJSON_AddStringToObject(out, "unit", "VND");
             cJSON_AddItemToObject(out, "prices", items);
+            if (char* txt = cJSON_PrintUnformatted(out)) {
+                std::lock_guard<std::mutex> lock(cache_mutex);
+                cache_brand = brand;
+                cache_json = txt;
+                cache_us = esp_timer_get_time();
+                cJSON_free(txt);
+            }
             return out;
         });
 
