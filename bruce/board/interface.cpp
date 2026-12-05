@@ -19,6 +19,15 @@
 // Everything is remappable at runtime from Config > Set Device pins.
 
 void _setup_gpio() {
+    // Make USB-CDC Serial non-blocking. Bruce's BruceConfig::saveFile() dumps the
+    // whole config to Serial on every save, and saveFile() runs at login time
+    // (addWebUISession). When the board is plugged into a computer the CDC is
+    // enumerated but usually nobody is reading it, so those writes block the
+    // async web-server task and the WebUI freezes right after login (the OLED
+    // task runs on its own, so its uptime keeps ticking). A 0 ms TX timeout makes
+    // Serial drop bytes instead of blocking when the host isn't draining them.
+    Serial.setTxTimeoutMs(0);
+
     bruceConfigPins.sys_i2c = {(gpio_num_t)8, (gpio_num_t)9}; // sda, scl
     bruceConfigPins.i2c_bus = {(gpio_num_t)8, (gpio_num_t)9}; // sda, scl
     setSysI2CBus(&Wire); // same pins as i2c_bus: never put Wire1 on them too
