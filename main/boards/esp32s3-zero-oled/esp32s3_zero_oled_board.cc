@@ -11,6 +11,7 @@
 #include "idle_screen.h"
 #include "info_services.h"
 #include "radio_player.h"
+#include "podcast_player.h"
 #include "led/single_led.h"
 #include "assets/lang_config.h"
 
@@ -166,6 +167,8 @@ private:
         InfoServices::GetInstance().RegisterTools();
         // Radio VOV: self.radio.play / stop / list
         RadioPlayer::GetInstance().RegisterTools();
+        // Podcast (truyện cổ tích, sách nói...): self.podcast.search / episodes / play / next
+        PodcastPlayer::GetInstance().RegisterTools();
 #if DISPLAY_HEIGHT == 64
         // Màn hình chờ: giờ to, ngày, âm lịch, thời tiết
         // Only with a working OLED: on NoDisplay LVGL is not running

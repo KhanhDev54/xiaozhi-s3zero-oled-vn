@@ -525,7 +525,29 @@ void RadioPlayer::Run() {
         acc.insert(acc.end(), in.begin(), in.begin() + n);
     }
     size_t id3 = Id3Length(acc);
-    if (id3 > 0 && id3 <= acc.size()) acc.erase(acc.begin(), acc.begin() + id3);
+    if (id3 > 0 && id3 <= acc.size()) {
+        acc.erase(acc.begin(), acc.begin() + id3);
+    } else if (id3 > acc.size() && id3 < 4 * 1024 * 1024) {
+        // Podcast MP3 files often start with a large ID3 tag (cover art): skip it, otherwise
+        // the JPEG bytes look like a stream of broken MP3 frames
+        size_t left = id3 - acc.size();
+        acc.clear();
+        while (left > 0 && !stop_requested_) {
+            int n = read_some(in.data(), std::min(in.size(), left));
+            if (n < 0) break;
+            left -= (size_t)n;
+        }
+        for (int tries = 0; !stop_requested_ && acc.size() < 4096 && tries < 40;) {
+            int n = read_some(in.data(), in.size());
+            if (n < 0) break;
+            if (n == 0) {
+                tries++;
+                continue;
+            }
+            acc.insert(acc.end(), in.begin(), in.begin() + n);
+        }
+        ESP_LOGI(TAG, "Skipped a %u KB ID3 tag", (unsigned)(id3 / 1024));
+    }
     StreamCodec sniffed = SniffCodec(acc);
     if (sniffed != StreamCodec::kUnknown && sniffed != kind) {
         ESP_LOGW(TAG, "Header says %d, data looks like %d: using data", (int)kind, (int)sniffed);

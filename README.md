@@ -172,6 +172,14 @@ Hỏi: *"Giá vàng hôm nay bao nhiêu?"*, *"Giá vàng DOJI"*, *"Tỷ giá đ�
   nếu họ thay đổi thì tính năng có thể ngừng chạy cho tới khi firmware được cập nhật.
 - Chỉ để tham khảo, không dùng thay cho bảng giá tại quầy.
 
+### Podcast, truyện cổ tích
+
+Hỏi: *"Mở truyện cổ tích cho bé"*, *"Tìm podcast kể chuyện cho bé"*, *"Có truyện Tấm Cám không?"*, *"Tập tiếp theo"*.
+
+- Tìm chương trình trong danh bạ công khai **Apple Podcasts** (không cần khoá), đọc RSS của chương trình
+  rồi phát file MP3 của tập do chính tác giả công bố. Âm thanh dừng khi gọi trợ lý.
+- Chỉ phát được tập MP3; chương trình chỉ có định dạng m4a thì chưa phát được.
+
 ### Tin tức
 
 Hỏi: *"Tin tức hôm nay có gì?"*, *"Có tin thể thao gì mới?"*, *"Đọc tin thế giới"*, *"Tin công nghệ"*.
