@@ -2,6 +2,8 @@
 
 #include <cJSON.h>
 #include <esp_log.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <http.h>
 
 #include <cctype>
@@ -12,6 +14,7 @@
 #include "mcp_server.h"
 #include "net_util.h"
 #include "radio_player.h"
+#include "settings.h"
 
 #define TAG "Podcast"
 
@@ -111,26 +114,33 @@ bool PodcastPlayer::Search(const std::string& query, std::string& error) {
     }
     std::lock_guard<std::mutex> lock(mutex_);
     shows_ = std::move(shows);
-    feed_show_ = -1;
-    episodes_.clear();
     return true;
 }
 
 // ---------------------------------------------------------------- feed
 
-// Read the RSS feed as a stream and keep the first kMaxEpisodes playable items. Feeds can be
-// several MB (hundreds of episodes), so the whole body is never held in memory.
-bool PodcastPlayer::LoadFeed(int show_index, std::string& error) {
-    std::string feed_url;
+bool PodcastPlayer::LoadShow(int show_index, std::string& error) {
+    std::string feed;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (show_index == feed_show_ && !episodes_.empty()) return true;
         if (show_index < 0 || show_index >= (int)shows_.size()) {
             error = "số thứ tự podcast không hợp lệ, hãy tìm lại bằng self.podcast.search";
             return false;
         }
-        feed_url = shows_[show_index].feed;
+        feed = shows_[show_index].feed;
     }
+    return LoadFeed(feed, false, error);
+}
+
+// Read the RSS feed as a stream and keep the first kMaxEpisodes playable items. Feeds can be
+// several MB (hundreds of episodes), so the whole body is never held in memory.
+// on_player_task: called between two episodes, give up when the player is asked to stop.
+bool PodcastPlayer::LoadFeed(const std::string& feed, bool on_player_task, std::string& error) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (feed == loaded_feed_ && !episodes_.empty()) return true;
+    }
+    std::string feed_url = feed;
     auto network = Board::GetInstance().GetNetwork();
     if (!network) {
         error = "không có mạng";
@@ -171,6 +181,11 @@ bool PodcastPlayer::LoadFeed(int show_index, std::string& error) {
     std::vector<char> chunk(4096);
     size_t total = 0, skipped_m4a = 0;
     while (eps.size() < kMaxEpisodes && total < kMaxFeedBytes) {
+        if (on_player_task && RadioPlayer::GetInstance().StopRequested()) {
+            http->Close();
+            error = "đã dừng";
+            return false;
+        }
         auto n = http->Read(chunk.data(), chunk.size());
         if (!n || *n == 0) break;
         total += *n;
@@ -218,28 +233,150 @@ bool PodcastPlayer::LoadFeed(int show_index, std::string& error) {
     }
     std::lock_guard<std::mutex> lock(mutex_);
     episodes_ = std::move(eps);
-    feed_show_ = show_index;
-    current_episode_ = -1;
+    loaded_feed_ = feed;
     return true;
 }
 
-bool PodcastPlayer::PlayEpisode(int episode_index, std::string& error) {
-    Episode ep;
+// ---------------------------------------------------------------- playback
+
+static const size_t kRewindBytes = 96 * 1024;  // resume a few seconds earlier (6 s at 128 kbps)
+static const int kMaxRetries = 4;
+static const int kMaxSkips = 3;
+
+// The settings are written from the player task, which has its stack in internal RAM as
+// flash writes require.
+void PodcastPlayer::SaveItem(const Item& item, size_t position) {
+    if (item.url.size() > 1500 || item.feed.size() > 1500) return;  // too long for NVS here
+    Settings s("podcast", true);
+    if (s.GetString("url") != item.url) {
+        s.SetString("feed", item.feed);
+        s.SetString("title", item.title);
+        s.SetString("url", item.url);
+    }
+    s.SetBool("forward", item.forward);
+    s.SetInt("pos", (int32_t)position);
+}
+
+bool PodcastPlayer::LoadItem(Item& item, size_t& position) {
+    Settings s("podcast", false);
+    item.feed = s.GetString("feed");
+    item.title = s.GetString("title");
+    item.url = s.GetString("url");
+    item.forward = s.GetBool("forward");
+    int32_t pos = s.GetInt("pos");
+    position = pos > 0 ? (size_t)pos : 0;
+    return !item.url.empty();
+}
+
+bool PodcastPlayer::NextItem(const Item& item, bool on_player_task, Item& next, std::string& error) {
+    if (!LoadFeed(item.feed, on_player_task, error)) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    int found = -1;
+    for (size_t i = 0; i < episodes_.size() && found < 0; i++) {
+        if (episodes_[i].url == item.url) found = (int)i;
+    }
+    // Some hosts put a changing token in the URL
+    for (size_t i = 0; i < episodes_.size() && found < 0; i++) {
+        if (episodes_[i].title == item.title) found = (int)i;
+    }
+    int index = item.forward ? found - 1 : found + 1;
+    if (found < 0 || index < 0 || index >= (int)episodes_.size()) {
+        error = "hết tập trong danh sách";
+        return false;
+    }
+    next = item;
+    next.title = episodes_[index].title;
+    next.url = episodes_[index].url;
+    return true;
+}
+
+RadioPlayer::Track PodcastPlayer::MakeTrack(std::shared_ptr<Playback> playback, size_t position) {
+    RadioPlayer::Track track;
+    track.url = playback->item.url;
+    track.name = playback->item.title;
+    track.codec = "MP3";
+    track.offset = position;
+    track.podcast = true;
+    track.on_progress = [playback](size_t pos) { SaveItem(playback->item, pos); };
+    track.on_end = [this, playback](RadioPlayer::EndReason reason, size_t pos, RadioPlayer::Track& next) {
+        return OnTrackEnd(*playback, reason, pos, next);
+    };
+    return track;
+}
+
+// Runs on the player task
+bool PodcastPlayer::OnTrackEnd(Playback& done, RadioPlayer::EndReason reason, size_t position,
+                               RadioPlayer::Track& next) {
+    using Reason = RadioPlayer::EndReason;
+    auto& player = RadioPlayer::GetInstance();
+
+    if (reason == Reason::kDropped || (reason == Reason::kFailed && done.retries > 0)) {
+        // Connection lost in the middle: reconnect at the same place
+        if (position > done.last_drop + 256 * 1024) done.retries = 0;
+        done.last_drop = position;
+        SaveItem(done.item, position);
+        if (++done.retries > kMaxRetries) return false;
+        ESP_LOGW(TAG, "Reconnecting at %u KB (attempt %d)", (unsigned)(position / 1024), done.retries);
+        for (int i = 0; i < done.retries * 20; i++) {
+            if (player.StopRequested()) return false;
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+        next = MakeTrack(std::make_shared<Playback>(done), position);
+        return true;
+    }
+
+    const bool skip = reason == Reason::kFailed && done.chained && done.skipped < kMaxSkips;
+    if (reason != Reason::kCompleted && !skip) {
+        if (reason != Reason::kFailed) SaveItem(done.item, position);
+        return false;
+    }
+
+    const bool stop_here = reason == Reason::kCompleted && player.ConsumeStopAfterTrack();
+    auto playback = std::make_shared<Playback>();
+    std::string error;
+    if (!NextItem(done.item, true, playback->item, error)) {
+        ESP_LOGI(TAG, "No next episode: %s", error.c_str());
+        if (reason == Reason::kCompleted) SaveItem(done.item, 0);
+        return false;
+    }
+    SaveItem(playback->item, 0);
+    if (stop_here) {
+        ESP_LOGI(TAG, "Stopping at the end of the episode as asked");
+        return false;
+    }
+    playback->chained = true;
+    playback->skipped = skip ? done.skipped + 1 : 0;
+    ESP_LOGI(TAG, "Next episode: %s", playback->item.title.c_str());
+    next = MakeTrack(playback, 0);
+    return true;
+}
+
+bool PodcastPlayer::PlayItem(const Item& item, size_t position, std::string& error) {
+    ESP_LOGI(TAG, "Play from %u KB: %s", (unsigned)(position / 1024), item.title.c_str());
+    auto playback = std::make_shared<Playback>();
+    playback->item = item;
+    // PlayTrack() first stops the previous episode, which saves its own position
+    if (!RadioPlayer::GetInstance().PlayTrack(MakeTrack(playback, position))) {
+        error = "không mở được tập này";
+        return false;
+    }
+    return true;
+}
+
+bool PodcastPlayer::PlayEpisode(int episode_index, bool forward, std::string& error) {
+    Item item;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (episode_index < 0 || episode_index >= (int)episodes_.size()) {
             error = "hết tập trong danh sách";
             return false;
         }
-        ep = episodes_[episode_index];
-        current_episode_ = episode_index;
+        item.feed = loaded_feed_;
+        item.title = episodes_[episode_index].title;
+        item.url = episodes_[episode_index].url;
+        item.forward = forward;
     }
-    ESP_LOGI(TAG, "Play episode %d: %s", episode_index + 1, ep.title.c_str());
-    if (!RadioPlayer::GetInstance().PlayUrl(ep.url, ep.title, "MP3")) {
-        error = "không mở được tập này";
-        return false;
-    }
-    return true;
+    return PlayItem(item, 0, error);
 }
 
 // ---------------------------------------------------------------- MCP tools
@@ -284,7 +421,7 @@ void PodcastPlayer::RegisterTools() {
                       Property("filter", kPropertyTypeString, std::string(""))}),
         [this](const PropertyList& p) -> ReturnValue {
             std::string err;
-            if (!LoadFeed(p["show"].value<int>() - 1, err)) {
+            if (!LoadShow(p["show"].value<int>() - 1, err)) {
                 return "{\"success\": false, \"message\": \"" + err + "\"}";
             }
             std::string filter = Lower(p["filter"].value<std::string>());
@@ -310,9 +447,12 @@ void PodcastPlayer::RegisterTools() {
         "hãy trả lời thật ngắn rồi kết thúc hội thoại để tập phát.\n"
         "Args:\n"
         "  show: index podcast trong kết quả tìm kiếm (mặc định 1)\n"
-        "  episode: số tập trong self.podcast.episodes (1 = mới nhất, mặc định)",
+        "  episode: số tập trong self.podcast.episodes (1 = mới nhất, mặc định)\n"
+        "  forward: hết tập thiết bị tự phát tập kế. false = sang tập cũ hơn (mặc định);\n"
+        "           true = sang tập mới hơn, dùng cho truyện dài chia phần khi nghe từ phần 1",
         PropertyList({Property("show", kPropertyTypeInteger, 1, 1, 20),
-                      Property("episode", kPropertyTypeInteger, 1, 1, 60)}),
+                      Property("episode", kPropertyTypeInteger, 1, 1, 60),
+                      Property("forward", kPropertyTypeBoolean, false)}),
         [this](const PropertyList& p) -> ReturnValue {
             std::string err;
             bool have_shows;
@@ -324,14 +464,11 @@ void PodcastPlayer::RegisterTools() {
             if (!have_shows && !Search("truyen co tich", err)) {
                 return "{\"success\": false, \"message\": \"Không tìm được podcast: " + err + "\"}";
             }
-            if (!LoadFeed(p["show"].value<int>() - 1, err) || !PlayEpisode(p["episode"].value<int>() - 1, err)) {
+            if (!LoadShow(p["show"].value<int>() - 1, err) ||
+                !PlayEpisode(p["episode"].value<int>() - 1, p["forward"].value<bool>(), err)) {
                 return "{\"success\": false, \"message\": \"" + err + "\"}";
             }
-            std::string title;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                title = episodes_[current_episode_].title;
-            }
+            std::string title = RadioPlayer::GetInstance().CurrentName();
             cJSON* root = cJSON_CreateObject();
             cJSON_AddBoolToObject(root, "success", true);
             cJSON_AddStringToObject(root, "title", title.c_str());
@@ -340,18 +477,40 @@ void PodcastPlayer::RegisterTools() {
         });
 
     mcp.AddTool("self.podcast.next",
-        "Phát tập kế tiếp (cũ hơn một tập) của podcast vừa nghe. Dùng khi người dùng nói 'tập tiếp', 'truyện khác'.",
+        "Phát tập kế tiếp của podcast vừa nghe. Dùng khi người dùng nói 'tập tiếp', 'truyện khác'.",
         PropertyList(),
         [this](const PropertyList&) -> ReturnValue {
-            int next;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                next = current_episode_ + 1;
-            }
+            Item item, next;
+            size_t position;
             std::string err;
-            if (!PlayEpisode(next, err)) {
+            if (!LoadItem(item, position)) {
+                return "{\"success\": false, \"message\": \"Chưa nghe podcast nào.\"}";
+            }
+            if (!NextItem(item, false, next, err) || !PlayItem(next, 0, err)) {
                 return "{\"success\": false, \"message\": \"" + err + "\"}";
             }
             return "{\"success\": true, \"message\": \"Đang mở tập tiếp theo.\"}";
+        });
+
+    mcp.AddTool("self.podcast.resume",
+        "Nghe tiếp podcast / truyện đang nghe dở, đúng chỗ đã dừng (nhớ cả khi tắt nguồn).\n"
+        "Dùng khi người dùng nói 'nghe tiếp', 'kể tiếp đi', 'mở lại truyện hôm qua'.",
+        PropertyList(),
+        [this](const PropertyList&) -> ReturnValue {
+            Item item;
+            size_t position;
+            std::string err;
+            if (!LoadItem(item, position)) {
+                return "{\"success\": false, \"message\": \"Chưa có tập nào đang nghe dở.\"}";
+            }
+            position = position > kRewindBytes ? position - kRewindBytes : 0;
+            if (!PlayItem(item, position, err)) {
+                return "{\"success\": false, \"message\": \"" + err + "\"}";
+            }
+            cJSON* root = cJSON_CreateObject();
+            cJSON_AddBoolToObject(root, "success", true);
+            cJSON_AddStringToObject(root, "title", item.title.c_str());
+            cJSON_AddStringToObject(root, "message", "Đang mở tiếp. Nói thật ngắn rồi kết thúc hội thoại để nghe.");
+            return root;
         });
 }

@@ -4,6 +4,7 @@
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <algorithm>
 #include <cstdio>
 #include <initializer_list>
 #include <ctime>
@@ -15,7 +16,6 @@
 #include "display.h"
 #include "info_services.h"
 #include "lunar_calendar.h"
-#include "radio_player.h"
 #include "settings.h"
 
 #define TAG "IdleScreen"
@@ -26,6 +26,10 @@ static const int kShowAfterIdleSeconds = 5;
 static const int kLineRotateSeconds = 5;
 static const int kIconX = 102;
 static const int kIconY = 6;
+static const int kBarsHeight = 42;
+static const int kBarPitch = 8;  // 16 bands x 8 px = the full 128 px
+static const int kBarWidth = 6;
+static const int kBarsPeriodMs = 100;
 
 enum IconKind { kIconNone = -1, kIconSun, kIconMoon, kIconPartly, kIconCloud, kIconRain, kIconStorm, kIconFog };
 
@@ -123,9 +127,94 @@ void IdleScreen::Create() {
     for (auto& ln : lines_) ln = MakeLine(icon_);
     lv_obj_add_flag(icon_, LV_OBJ_FLAG_HIDDEN);
 
+    bars_ = lv_obj_create(c);
+    lv_obj_remove_style_all(bars_);
+    lv_obj_set_size(bars_, LV_HOR_RES, kBarsHeight);
+    lv_obj_set_pos(bars_, 0, 2);
+    lv_obj_clear_flag(bars_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(bars_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_event_cb(
+        bars_, [](lv_event_t* e) { static_cast<IdleScreen*>(lv_event_get_user_data(e))->DrawBars(e); },
+        LV_EVENT_DRAW_MAIN, this);
+    bars_timer_ = lv_timer_create(
+        [](lv_timer_t* timer) { static_cast<IdleScreen*>(lv_timer_get_user_data(timer))->AnimateBars(); },
+        kBarsPeriodMs, this);
+    lv_timer_pause(bars_timer_);
+
     container_ = c;
     time_label_ = t;
     line_label_ = l;
+}
+
+// Swap the clock and weather icon for the spectrum bars, and back
+void IdleScreen::SetPlaying(bool playing) {
+    if (playing == playing_) return;
+    playing_ = playing;
+    playing_ticks_ = 0;
+    if (playing) {
+        std::fill(std::begin(bar_), std::end(bar_), 0);
+        std::fill(std::begin(cap_), std::end(cap_), 0);
+        lv_obj_add_flag(time_label_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(icon_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(bars_, LV_OBJ_FLAG_HIDDEN);
+        lv_timer_resume(bars_timer_);
+    } else {
+        lv_timer_pause(bars_timer_);
+        lv_obj_add_flag(bars_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(time_label_, LV_OBJ_FLAG_HIDDEN);
+        icon_kind_ = -2;  // DrawIcon() shows the icon again
+    }
+}
+
+// LVGL timer: bars jump up with the sound and sink slowly, markers hang for a moment
+void IdleScreen::AnimateBars() {
+    uint8_t levels[RadioPlayer::kBands];
+    RadioPlayer::GetInstance().GetSpectrum(levels);
+    bool dirty = false;
+    for (int i = 0; i < RadioPlayer::kBands; i++) {
+        int target = levels[i] * (kBarsHeight - 3) / 100;
+        int bar = std::max(target, bar_[i] - 4);
+        int cap = cap_[i];
+        if (bar >= cap) {
+            cap = bar;
+            cap_hold_[i] = 5;
+        } else if (cap_hold_[i] > 0) {
+            cap_hold_[i]--;
+        } else {
+            cap = std::max(bar, cap - 2);
+        }
+        dirty = dirty || bar != bar_[i] || cap != cap_[i];
+        bar_[i] = bar;
+        cap_[i] = cap;
+    }
+    if (dirty) lv_obj_invalidate(bars_);
+}
+
+void IdleScreen::DrawBars(lv_event_t* e) {
+    lv_layer_t* layer = lv_event_get_layer(e);
+    lv_area_t box;
+    lv_obj_get_coords(bars_, &box);
+    lv_draw_rect_dsc_t dsc;
+    lv_draw_rect_dsc_init(&dsc);
+    dsc.bg_color = lv_color_black();  // lit pixels
+    dsc.bg_opa = LV_OPA_COVER;
+    for (int i = 0; i < RadioPlayer::kBands; i++) {
+        lv_area_t a;
+        a.x1 = box.x1 + i * kBarPitch + (kBarPitch - kBarWidth) / 2;
+        a.x2 = a.x1 + kBarWidth - 1;
+        a.y2 = box.y2;
+        a.y1 = box.y2 - bar_[i];  // at least one row, so silence shows a dotted base line
+        lv_draw_rect(layer, &dsc, &a);
+        if (cap_[i] > bar_[i] + 1) {
+            a.y1 = a.y2 = box.y2 - cap_[i] - 1;
+            lv_draw_rect(layer, &dsc, &a);
+        }
+    }
+}
+
+void IdleScreen::SetLine(const std::string& text) {
+    // Setting the same text again would restart the scrolling
+    if (text != lv_label_get_text(line_label_)) lv_label_set_text(line_label_, text.c_str());
 }
 
 void IdleScreen::DrawIcon(int code, bool is_day) {
@@ -313,6 +402,7 @@ void IdleScreen::Tick() {
     }
     if (time_ok) UpdateContrast(tmv.tm_hour);
     if (!want) {
+        SetPlaying(false);
         SetVisible(false);
         return;
     }
@@ -321,15 +411,29 @@ void IdleScreen::Tick() {
     snprintf(hhmm, sizeof(hhmm), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
     lv_label_set_text(time_label_, hhmm);
 
-    WeatherNow w = InfoServices::GetInstance().GetWeather();
-    DrawIcon(w.valid ? w.code : -1, w.is_day);
-
     // Use the theme's text font (supports Vietnamese once assets are loaded)
     lv_obj_set_style_text_font(line_label_, lv_obj_get_style_text_font(lv_screen_active(), LV_PART_MAIN), 0);
 
-    std::vector<std::string> lines;
     auto& radio = RadioPlayer::GetInstance();
-    if (radio.IsPlaying()) lines.push_back("Radio: " + radio.CurrentName());
+    const std::string title = (radio.IsPodcast() ? "Podcast: " : "Radio: ") + radio.CurrentName();
+    SetPlaying(radio.IsPlaying() && radio.IsAudible());
+    if (playing_) {
+        // The title (long ones need time to scroll), then the time for a few seconds
+        if (playing_ticks_++ % 20 < 15) {
+            SetLine(title);
+        } else {
+            int left = radio.SleepMinutesLeft();
+            SetLine(left > 0 ? std::string(hhmm) + " · Tắt sau " + std::to_string(left) + "p" : std::string(hhmm));
+        }
+        SetVisible(true);
+        return;
+    }
+
+    WeatherNow w = InfoServices::GetInstance().GetWeather();
+    DrawIcon(w.valid ? w.code : -1, w.is_day);
+
+    std::vector<std::string> lines;
+    if (radio.IsPlaying()) lines.push_back(title);
     {
         static const char* wd[] = {"CN", "T2", "T3", "T4", "T5", "T6", "T7"};
         char date[48];
@@ -346,9 +450,6 @@ void IdleScreen::Tick() {
     }
     if (!countdown_cache_.empty()) lines.push_back(countdown_cache_);
 
-    const std::string& text = lines[(tick_ / kLineRotateSeconds) % lines.size()];
-    if (text != lv_label_get_text(line_label_)) {
-        lv_label_set_text(line_label_, text.c_str());
-    }
+    SetLine(lines[(tick_ / kLineRotateSeconds) % lines.size()]);
     SetVisible(true);
 }

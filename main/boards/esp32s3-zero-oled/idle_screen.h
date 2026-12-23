@@ -3,13 +3,16 @@
 
 // Full-screen idle overlay for the 128x64 OLED: big clock, a small weather icon
 // drawn with LVGL shapes, and a rotating line (weekday/date/lunar, weather/AQI,
-// days until Rằm / mùng 1, radio station). Dims the OLED at night.
+// days until Rằm / mùng 1). Dims the OLED at night. While radio or a podcast is playing,
+// spectrum bars take the place of the clock and the line shows the title and the time.
 
 #include <cstdint>
 #include <string>
 
 #include <esp_lcd_panel_io.h>
 #include <lvgl.h>
+
+#include "radio_player.h"
 
 class Display;
 
@@ -34,6 +37,10 @@ private:
     void Tick();
     void Create();
     void SetVisible(bool visible);
+    void SetPlaying(bool playing);
+    void SetLine(const std::string& text);
+    void AnimateBars();
+    void DrawBars(lv_event_t* e);
     void DrawIcon(int wmo_code, bool is_day);
     void UpdateContrast(int hour);
     static std::string LunarCountdown(int day, int month, int year);
@@ -50,6 +57,13 @@ private:
     lv_obj_t* inner_[4] = {};  // unlit copies inset by 2 px: turn the filled cloud into an outline
     lv_obj_t* lines_[4] = {};
     lv_point_precise_t line_pts_[4][3] = {};
+    lv_obj_t* bars_ = nullptr;  // spectrum, drawn by DrawBars()
+    lv_timer_t* bars_timer_ = nullptr;
+    int bar_[RadioPlayer::kBands] = {};       // current height in pixels
+    int cap_[RadioPlayer::kBands] = {};       // falling marker above each bar
+    int cap_hold_[RadioPlayer::kBands] = {};  // ticks before the marker starts falling
+    bool playing_ = false;
+    int playing_ticks_ = 0;
     int icon_kind_ = -2;
     int contrast_ = -1;
     bool night_on_ = true;  // set on the Wi-Fi setup page ("Tùy chỉnh")
