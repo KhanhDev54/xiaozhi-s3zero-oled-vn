@@ -8,6 +8,7 @@
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -72,7 +73,7 @@ const char* RadioPlayer::StationName(int i) { return kStations[i].name; }
 
 std::string RadioPlayer::CurrentName() {
     std::lock_guard<std::mutex> lock(mutex_);
-    return name_;
+    return track_.name;
 }
 
 bool RadioPlayer::Play(const std::string& station_key) {
@@ -82,20 +83,29 @@ bool RadioPlayer::Play(const std::string& station_key) {
 }
 
 bool RadioPlayer::PlayUrl(const std::string& url, const std::string& name, const std::string& codec_hint) {
-    if (url.empty()) return false;
+    Track track;
+    track.url = url;
+    track.name = name;
+    track.codec = codec_hint;
+    return PlayTrack(track);
+}
+
+bool RadioPlayer::PlayTrack(const Track& track) {
+    if (track.url.empty()) return false;
     Stop();
     if (task_running_) {
         // The old stream is stuck in a network read: starting a second task now would leave
         // two decoders running (and both would ignore stop_requested_ once it is reset).
-        ESP_LOGW(TAG, "Previous stream has not stopped yet, not starting %s", name.c_str());
+        ESP_LOGW(TAG, "Previous stream has not stopped yet, not starting %s", track.name.c_str());
         return false;
     }
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        url_ = url;
-        name_ = name;
-        codec_hint_ = codec_hint;
+        track_ = track;
+        interrupted_us_ = 0;
     }
+    podcast_ = track.podcast;
+    if (SleepDue()) sleep_at_us_ = 0;  // an old timer that ran out while nothing was playing
     stop_requested_ = false;
     playing_ = true;
     task_running_ = true;
@@ -118,10 +128,114 @@ void RadioPlayer::Stop() {
 
 void RadioPlayer::TaskEntry(void* arg) {
     auto* self = static_cast<RadioPlayer*>(arg);
-    self->Run();
+    self->TaskLoop();
     self->playing_ = false;
     self->task_running_ = false;
     vTaskDelete(nullptr);
+}
+
+void RadioPlayer::TaskLoop() {
+    for (bool chained = false;; chained = true) {
+        size_t position = 0;
+        EndReason reason = Run(chained, position);
+        audible_ = false;
+        for (auto& l : levels_) l = 0;
+        if (reason == EndReason::kSleep) {
+            ESP_LOGI(TAG, "Sleep timer: playback stopped");
+            sleep_at_us_ = 0;
+        }
+
+        Track current;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (track_.podcast) track_.offset = position;
+            interrupted_us_ = reason == EndReason::kInterrupted ? esp_timer_get_time() : 0;
+            current = track_;
+        }
+        Track next;
+        if (!current.on_end || !current.on_end(reason, position, next) || stop_requested_) return;
+        podcast_ = next.podcast;
+        std::lock_guard<std::mutex> lock(mutex_);
+        track_ = std::move(next);
+    }
+}
+
+bool RadioPlayer::ContinueInterrupted() {
+    Track track;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // Only what this conversation interrupted, not something from hours ago
+        if (interrupted_us_ == 0 || esp_timer_get_time() - interrupted_us_ > 5 * 60 * 1000000LL) return false;
+        track = track_;
+    }
+    return PlayTrack(track);
+}
+
+// ---------------------------------------------------------------------------
+// Sleep timer
+
+static const int64_t kFadeUs = 10 * 1000000LL;  // fade out over the last 10 s
+
+void RadioPlayer::SetSleepTimer(int minutes, bool after_track) {
+    stop_after_track_ = after_track;
+    sleep_at_us_ = minutes > 0 ? esp_timer_get_time() + minutes * 60 * 1000000LL : 0;
+}
+
+int RadioPlayer::SleepMinutesLeft() const {
+    int64_t at = sleep_at_us_;
+    if (at == 0) return 0;
+    int64_t left = at - esp_timer_get_time();
+    return left > 0 ? (int)((left + 59999999) / 60000000) : 0;
+}
+
+bool RadioPlayer::SleepDue() {
+    int64_t at = sleep_at_us_;
+    return at != 0 && esp_timer_get_time() >= at;
+}
+
+// ---------------------------------------------------------------------------
+// Spectrum for the OLED: one Goertzel filter per band (100 Hz - 8 kHz, log spaced). Low bands
+// use a longer window than high bands, so each covers roughly its share of the range. This is
+// a few thousand multiplications per update, much cheaper than decoding.
+
+static const size_t kWindow = 512;
+
+void RadioPlayer::UpdateSpectrum(const std::vector<int16_t>& pcm, int rate) {
+    if (pcm.size() >= kWindow) {
+        window_.assign(pcm.end() - kWindow, pcm.end());
+    } else {
+        window_.insert(window_.end(), pcm.begin(), pcm.end());
+        if (window_.size() > kWindow) window_.erase(window_.begin(), window_.end() - kWindow);
+    }
+    if (window_.size() < kWindow) return;
+
+    for (int b = 0; b < kBands; b++) {
+        const float freq = 100.0f * powf(80.0f, (float)b / (kBands - 1));
+        const int n = std::clamp((int)(6.0f * rate / freq), 64, (int)kWindow);
+        const int16_t* x = window_.data() + kWindow - n;
+        const float coeff = 2.0f * cosf(2.0f * (float)M_PI * freq / rate);
+        // Hann window from the recurrence cos((i+1)t) = 2 cos(t) cos(it) - cos((i-1)t)
+        const float step = cosf(2.0f * (float)M_PI / n);
+        float c = 1.0f, c_prev = step;
+        float s1 = 0, s2 = 0;
+        for (int i = 0; i < n; i++) {
+            float s0 = x[i] * (0.5f - 0.5f * c) + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+            float c_next = 2.0f * step * c - c_prev;
+            c_prev = c;
+            c = c_next;
+        }
+        float power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+        float amplitude = 4.0f * sqrtf(std::max(power, 0.0f)) / n;
+        // -58 dBFS -> 0, -13 dBFS -> 100, plus a tilt because music has less energy up high
+        float db = 20.0f * log10f(amplitude / 32768.0f + 1e-6f) + 1.2f * b;
+        levels_[b] = (uint8_t)std::clamp((db + 58.0f) * (100.0f / 45.0f), 0.0f, 100.0f);
+    }
+}
+
+void RadioPlayer::GetSpectrum(uint8_t (&levels)[kBands]) const {
+    for (int b = 0; b < kBands; b++) levels[b] = levels_[b];
 }
 
 // ---------------------------------------------------------------------------
@@ -383,20 +497,27 @@ private:
     std::atomic<bool> running_{false};
 };
 
-void RadioPlayer::Run() {
+// `position` returns how far into the file playback got, in bytes.
+// `chained`: started right after another track, not by a voice command.
+RadioPlayer::EndReason RadioPlayer::Run(bool chained, size_t& position) {
     std::string url, name, hint;
+    size_t offset;
+    std::function<void(size_t)> on_progress;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        url = url_;
-        name = name_;
-        hint = codec_hint_;
+        url = track_.url;
+        name = track_.name;
+        hint = track_.codec;
+        offset = track_.offset;
+        on_progress = track_.on_progress;
     }
+    position = offset;
     ESP_LOGI(TAG, "Play %s (%s)", name.c_str(), url.c_str());
 
     auto& app = Application::GetInstance();
     auto* codec = Board::GetInstance().GetAudioCodec();
     auto network = Board::GetInstance().GetNetwork();
-    if (codec == nullptr || network == nullptr) return;
+    if (codec == nullptr || network == nullptr) return EndReason::kFailed;
 
     // When started from a voice command the assistant is still talking: wait until the
     // conversation ends (device idle), then connect and play. Stop only when a NEW
@@ -411,9 +532,11 @@ void RadioPlayer::Run() {
     for (int i = 0; !stop_requested_; i++) {
         DeviceState st = app.GetDeviceState();
         if (st == kDeviceStateIdle) break;
+        // Between two episodes a busy device means that the user has just called the assistant
+        if (chained) return EndReason::kInterrupted;
         if (i > 1200) {  // ~2 minutes
             ESP_LOGW(TAG, "Device never became idle (state %d), giving up", (int)st);
-            return;
+            return EndReason::kFailed;
         }
         listening_ticks = st == kDeviceStateListening ? listening_ticks + 1 : 0;
         if (listening_ticks >= 10 && close_attempts < 5) {
@@ -425,7 +548,8 @@ void RadioPlayer::Run() {
         vTaskDelay(pdMS_TO_TICKS(100));
     }
     ESP_LOGI(TAG, "Device idle, connecting to the stream");
-    if (stop_requested_) return;
+    if (stop_requested_) return EndReason::kStopped;
+    if (SleepDue()) return EndReason::kSleep;
 
     const bool hls = url.find(".m3u8") != std::string::npos;
     std::unique_ptr<Http> http;
@@ -448,6 +572,7 @@ void RadioPlayer::Run() {
         http = network->CreateHttp(1);
         http->SetHeader("Icy-MetaData", "0");
         http->SetHeader("User-Agent", "KenDev-Xiaozhi/1.0");
+        if (offset > 0) http->SetHeader("Range", "bytes=" + std::to_string(offset) + "-");
         if (auto opened = http->Open("GET", url); !opened) {
             ESP_LOGE(TAG, "Open failed: %s", opened.error().ToString().c_str());
             // Some servers (stream.vovmedia.vn) reject the TLS handshake on this firmware.
@@ -477,9 +602,13 @@ void RadioPlayer::Run() {
             url = loc;
             continue;
         }
-        if (code != 200) {
+        if (code != 200 && code != 206) {
             ESP_LOGE(TAG, "Bad HTTP status %d", code);
             break;
+        }
+        if (offset > 0 && code == 200) {
+            ESP_LOGW(TAG, "Server ignores Range: playing from the start");
+            offset = 0;
         }
         ok = true;
     }
@@ -490,20 +619,24 @@ void RadioPlayer::Run() {
             if (display) display->ShowNotification(("Không mở được: " + name).c_str(), 3000);
         });
         if (http) http->Close();
-        return;
+        return stop_requested_ ? EndReason::kStopped : EndReason::kFailed;
     }
 
     StreamCodec kind = CodecFromText(ctype);
     if (kind == StreamCodec::kUnknown) kind = CodecFromText(hint);
 
+    size_t read_total = 0;
+    bool read_error = false;
     // >0 bytes, 0 nothing yet (HLS buffer empty), -1 end of stream / error
     auto read_some = [&](uint8_t* buf, size_t n) -> int {
         if (feeder) return feeder->Read(buf, n, 500);
         auto r = http->Read(reinterpret_cast<char*>(buf), n);
         if (!r) {
             ESP_LOGE(TAG, "Read failed: %s", r.error().ToString().c_str());
+            read_error = true;
             return -1;
         }
+        read_total += (size_t)*r;
         return *r > 0 ? (int)*r : -1;
     };
     auto close_source = [&]() {
@@ -560,7 +693,7 @@ void RadioPlayer::Run() {
             if (display) display->ShowNotification("Định dạng đài không hỗ trợ", 3000);
         });
         close_source();
-        return;
+        return stop_requested_ ? EndReason::kStopped : EndReason::kFailed;
     }
     const bool is_mp3 = kind == StreamCodec::kMp3;
     ESP_LOGI(TAG, "Stream codec: %s", is_mp3 ? "MP3" : "AAC");
@@ -577,7 +710,7 @@ void RadioPlayer::Run() {
     if (oret != ESP_AUDIO_ERR_OK || dec == nullptr) {
         ESP_LOGE(TAG, "Decoder open failed (%d)", (int)oret);
         close_source();
-        return;
+        return EndReason::kFailed;
     }
     auto frame_len = is_mp3 ? Mp3FrameLength : AdtsFrameLength;
     const size_t min_header = is_mp3 ? 4 : 7;
@@ -585,9 +718,9 @@ void RadioPlayer::Run() {
         return is_mp3 ? esp_mp3_dec_decode(dec, raw, f, info) : esp_aac_dec_decode(dec, raw, f, info);
     };
 
-    app.Schedule([name]() {
+    app.Schedule([name, podcast = podcast_.load()]() {
         auto display = Board::GetInstance().GetDisplay();
-        if (display) display->ShowNotification(("Radio: " + name).c_str(), 3000);
+        if (display) display->ShowNotification(((podcast ? "Podcast: " : "Radio: ") + name).c_str(), 3000);
     });
 
     std::vector<uint8_t> pcm(8192);
@@ -602,20 +735,35 @@ void RadioPlayer::Run() {
     int frames_found = 0, frames_ok = 0;
     int last_rate = 0, last_ch = 0;
     int64_t last_report = esp_timer_get_time();
+    int64_t last_progress = last_report;
+    int64_t last_spectrum = 0;
+    window_.clear();
 
+    EndReason reason = EndReason::kStopped;
     bool first = true;
-    while (!stop_requested_) {
+    bool give_up = false;
+    while (!stop_requested_ && !give_up) {
+        // acc starts at the first byte that has not been decoded yet
+        position = offset + read_total - std::min(read_total, acc.size());
+        if (SleepDue()) {
+            reason = EndReason::kSleep;
+            break;
+        }
         // The assistant needs the speaker/mic: stop the radio
         DeviceState st = app.GetDeviceState();
         if (st == kDeviceStateListening || st == kDeviceStateSpeaking || st == kDeviceStateConnecting) {
             ESP_LOGI(TAG, "Stopping radio: assistant active");
+            reason = EndReason::kInterrupted;
             break;
         }
 
         if (!first) {
             int n = read_some(in.data(), in.size());
             if (n < 0) {
-                ESP_LOGW(TAG, "Stream ended");
+                ESP_LOGW(TAG, "Stream ended%s", read_error ? " (connection lost)" : "");
+                reason = frames_ok == 0 ? EndReason::kFailed
+                         : read_error   ? EndReason::kDropped
+                                        : EndReason::kCompleted;
                 break;
             }
             if (n == 0) continue;  // HLS buffer empty: check the device state again
@@ -628,6 +776,10 @@ void RadioPlayer::Run() {
             ESP_LOGI(TAG, "diag: %u KB read, frames %d, decoded %d, errors %d, %d Hz x%d -> %d Hz",
                      (unsigned)(total_bytes / 1024), frames_found, frames_ok, errors, last_rate, last_ch,
                      out_rate);
+        }
+        if (on_progress && esp_timer_get_time() - last_progress > 180 * 1000000LL) {
+            last_progress = esp_timer_get_time();
+            on_progress(position);
         }
 
         size_t pos = 0;
@@ -672,7 +824,8 @@ void RadioPlayer::Run() {
                 // only give up when nothing at all has been decoded
                 if (++errors > 200 && frames_ok == 0) {
                     ESP_LOGE(TAG, "Too many decode errors");
-                    stop_requested_ = true;
+                    reason = EndReason::kFailed;
+                    give_up = true;
                     break;
                 }
                 continue;
@@ -712,8 +865,19 @@ void RadioPlayer::Run() {
             }
 
             if (!out.empty()) {
+                int64_t now = esp_timer_get_time();
+                if (now - last_spectrum > 80000) {
+                    last_spectrum = now;
+                    UpdateSpectrum(out, out_rate);
+                }
+                int64_t sleep_at = sleep_at_us_;
+                if (sleep_at != 0 && sleep_at - now < kFadeUs) {
+                    float gain = std::max<int64_t>(sleep_at - now, 0) / (float)kFadeUs;
+                    for (auto& v : out) v = (int16_t)(v * gain);
+                }
                 app.GetAudioService().KeepOutputAlive();
                 codec->OutputData(out);
+                audible_ = true;
             }
         }
         if (pos > 0) acc.erase(acc.begin(), acc.begin() + pos);
@@ -724,6 +888,7 @@ void RadioPlayer::Run() {
     if (is_mp3) esp_mp3_dec_close(dec);
     else esp_aac_dec_close(dec);
     ESP_LOGI(TAG, "Radio stopped (%u KB, %d frames decoded)", (unsigned)(total_bytes / 1024), frames_ok);
+    return reason;
 }
 
 // ---------------------------------------------------------------------------
@@ -879,7 +1044,31 @@ void RadioPlayer::RegisterTools() {
     mcp.AddTool("self.radio.stop", "Tắt radio hoặc đài nhạc đang phát.", PropertyList(),
         [this](const PropertyList&) -> ReturnValue {
             Stop();
+            SetSleepTimer(0, false);
+            std::lock_guard<std::mutex> lock(mutex_);
+            interrupted_us_ = 0;
             return true;
+        });
+
+    mcp.AddTool("self.audio.sleep_timer",
+        "Hẹn giờ TẮT radio / nhạc / podcast (khác self.timer là hẹn giờ đổ chuông).\n"
+        "Dùng khi người dùng nói 'nửa tiếng nữa thì tắt', 'hết truyện này thì tắt', 'bỏ hẹn giờ tắt'.\n"
+        "Nếu đang nghe dở thì thiết bị tự phát tiếp sau khi hẹn, không cần gọi lại tool phát.\n"
+        "Args:\n"
+        "  minutes: số phút nữa thì tắt; 0 = bỏ hẹn giờ\n"
+        "  after_episode: true = tắt khi hết tập podcast đang nghe (để minutes = 0)",
+        PropertyList({Property("minutes", kPropertyTypeInteger, 0, 0, 600),
+                      Property("after_episode", kPropertyTypeBoolean, false)}),
+        [this](const PropertyList& p) -> ReturnValue {
+            int minutes = p["minutes"].value<int>();
+            bool after = p["after_episode"].value<bool>();
+            SetSleepTimer(minutes, after);
+            bool playing = IsPlaying() || ContinueInterrupted();
+            std::string msg = minutes > 0 ? "Sẽ tắt sau " + std::to_string(minutes) + " phút."
+                              : after     ? "Sẽ tắt khi hết tập này."
+                                          : "Đã bỏ hẹn giờ tắt.";
+            msg += playing ? " Đang phát tiếp, nói thật ngắn rồi kết thúc hội thoại." : " Hiện chưa phát gì.";
+            return "{\"success\": true, \"message\": \"" + msg + "\"}";
         });
 
     mcp.AddTool("self.radio.list", "Danh sách kênh VOV có sẵn.", PropertyList(),

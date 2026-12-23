@@ -178,6 +178,10 @@ Hỏi: *"Mở truyện cổ tích cho bé"*, *"Tìm podcast kể chuyện cho b�
 
 - Tìm chương trình trong danh bạ công khai **Apple Podcasts** (không cần khoá), đọc RSS của chương trình
   rồi phát file MP3 của tập do chính tác giả công bố. Âm thanh dừng khi gọi trợ lý.
+- Hết tập thì **tự sang tập kế**. Nói *"Nghe tiếp"* để nghe tiếp chỗ đang dở, kể cả sau khi tắt nguồn
+  (vị trí được lưu khi dừng và mỗi 3 phút khi đang phát).
+- Hẹn giờ tắt (dùng cả cho radio): *"30 phút nữa thì tắt"*, *"Hết truyện này thì tắt"*, *"Bỏ hẹn giờ tắt"*.
+  Âm thanh nhỏ dần trong 10 giây cuối.
 - Chỉ phát được tập MP3; chương trình chỉ có định dạng m4a thì chưa phát được.
 
 ### Tin tức
@@ -196,8 +200,8 @@ Nói: *"Mở radio VOV1"*, *"Nghe VOV giao thông Hà Nội"*, *"Mở đài âm 
 - Kênh: VOV1 (thời sự), VOV2 (văn hoá), VOV3 (âm nhạc), VOV5, VOV Giao thông Hà Nội / TP.HCM, VOV Mekong.
 - Radio **bắt đầu phát sau khi cuộc trò chuyện kết thúc**, và **tự dừng khi bạn gọi "Sophia"**
   hoặc bấm nút đánh thức — muốn nghe tiếp thì bảo mở lại.
-- Nút tăng/giảm âm lượng dùng được khi đang nghe radio; màn chờ hiện tên kênh.
-- Luồng phát trực tiếp từ `stream.vovmedia.vn` (AAC). Cần mạng ổn định.
+- Nút tăng/giảm âm lượng dùng được khi đang nghe radio; màn chờ hiện sóng nhạc, tên kênh và giờ.
+- Luồng phát trực tiếp từ `str.vov.gov.vn` (HLS, AAC). Cần mạng ổn định.
 
 ## 9. Xử lý sự cố
 
