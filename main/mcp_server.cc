@@ -603,7 +603,7 @@ void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* to
         if (cJSON_IsObject(tool_arguments)) {
             auto value = cJSON_GetObjectItem(tool_arguments, argument.name().c_str());
             if (argument.type() == kPropertyTypeBoolean && cJSON_IsBool(value)) {
-                validation = argument.set_value<bool>(value->valueint == 1);
+                validation = argument.set_value<bool>(cJSON_IsTrue(value));
                 found = true;
             } else if (argument.type() == kPropertyTypeInteger && cJSON_IsNumber(value)) {
                 validation = argument.set_value<int>(value->valueint);

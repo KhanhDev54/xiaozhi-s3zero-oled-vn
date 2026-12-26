@@ -7,6 +7,7 @@
 #include <http.h>
 
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 
@@ -18,7 +19,7 @@
 
 #define TAG "Podcast"
 
-static const size_t kMaxEpisodes = 60;
+static const int kMaxEpisodes = 60;
 static const size_t kMaxFeedBytes = 768 * 1024;  // big feeds: only read the newest episodes
 
 static void ReplaceAll(std::string& s, const char* from, const char* to) {
@@ -29,14 +30,53 @@ static void ReplaceAll(std::string& s, const char* from, const char* to) {
     }
 }
 
+static void AppendUtf8(std::string& out, uint32_t cp) {
+    if (cp < 0x80) {
+        out += (char)cp;
+    } else if (cp < 0x800) {
+        out += (char)(0xC0 | (cp >> 6));
+        out += (char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        out += (char)(0xE0 | (cp >> 12));
+        out += (char)(0x80 | ((cp >> 6) & 0x3F));
+        out += (char)(0x80 | (cp & 0x3F));
+    } else {
+        out += (char)(0xF0 | (cp >> 18));
+        out += (char)(0x80 | ((cp >> 12) & 0x3F));
+        out += (char)(0x80 | ((cp >> 6) & 0x3F));
+        out += (char)(0x80 | (cp & 0x3F));
+    }
+}
+
+// &#7845; and &#x1EA5; -> the character
+static std::string DecodeNumericEntities(const std::string& s) {
+    std::string out;
+    size_t pos = 0, p;
+    while ((p = s.find("&#", pos)) != std::string::npos) {
+        out.append(s, pos, p - pos);
+        const bool hex = p + 2 < s.size() && (s[p + 2] == 'x' || s[p + 2] == 'X');
+        const char* digits = s.c_str() + p + (hex ? 3 : 2);
+        char* end = nullptr;
+        unsigned long cp = isxdigit((unsigned char)*digits) ? strtoul(digits, &end, hex ? 16 : 10) : 0;
+        if (cp < 0x20 || cp > 0x10FFFF || (cp >= 0xD800 && cp < 0xE000) || *end != ';') {
+            out += "&#";  // not an entity we understand: leave it
+            pos = p + 2;
+            continue;
+        }
+        AppendUtf8(out, (uint32_t)cp);
+        pos = (size_t)(end - s.c_str()) + 1;
+    }
+    out.append(s, pos, std::string::npos);
+    return out;
+}
+
 static std::string DecodeEntities(std::string s) {
     ReplaceAll(s, "&lt;", "<");
     ReplaceAll(s, "&gt;", ">");
     ReplaceAll(s, "&quot;", "\"");
-    ReplaceAll(s, "&#39;", "'");
     ReplaceAll(s, "&apos;", "'");
     ReplaceAll(s, "&amp;", "&");
-    return s;
+    return DecodeNumericEntities(s);
 }
 
 static std::string TagText(const std::string& block, const char* tag) {
@@ -119,6 +159,16 @@ bool PodcastPlayer::Search(const std::string& query, std::string& error) {
 
 // ---------------------------------------------------------------- feed
 
+void PodcastPlayer::EpisodeList::Add(const std::string& title, const std::string& url) {
+    if (text.capacity() < 16 * 1024) text.reserve(16 * 1024);
+    Entry entry;
+    entry.title = text.size();
+    text.append(title).push_back('\0');
+    entry.url = text.size();
+    text.append(url).push_back('\0');
+    entries.push_back(entry);
+}
+
 bool PodcastPlayer::LoadShow(int show_index, std::string& error) {
     std::string feed;
     {
@@ -138,7 +188,7 @@ bool PodcastPlayer::LoadShow(int show_index, std::string& error) {
 bool PodcastPlayer::LoadFeed(const std::string& feed, bool on_player_task, std::string& error) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (feed == loaded_feed_ && !episodes_.empty()) return true;
+        if (feed == loaded_feed_ && episodes_.size() > 0) return true;
     }
     std::string feed_url = feed;
     auto network = Board::GetInstance().GetNetwork();
@@ -176,7 +226,7 @@ bool PodcastPlayer::LoadFeed(const std::string& feed, bool on_player_task, std::
         return false;
     }
 
-    std::vector<Episode> eps;
+    EpisodeList eps;
     std::string buf;
     std::vector<char> chunk(4096);
     size_t total = 0, skipped_m4a = 0;
@@ -211,11 +261,12 @@ bool PodcastPlayer::LoadFeed(const std::string& feed, bool on_player_task, std::
                 skipped_m4a++;  // m4a/aac-in-mp4 is not supported by the decoder
                 continue;
             }
-            Episode ep;
-            ep.title = TagText(block, "title");
-            if (ep.title.size() > 120) ep.title.resize(120);
-            ep.url = url;
-            eps.push_back(std::move(ep));
+            std::string title = TagText(block, "title");
+            for (auto& c : title) {
+                if ((unsigned char)c < 0x20) c = ' ';  // line breaks do not fit on the OLED line
+            }
+            zero::ClipUtf8(title, 120);
+            eps.Add(title, url);
         }
         // Keep only the unfinished tail (an <item> may span chunks)
         if (pos > 0) {
@@ -227,7 +278,7 @@ bool PodcastPlayer::LoadFeed(const std::string& feed, bool on_player_task, std::
     http->Close();
     ESP_LOGI(TAG, "Feed: %u episodes kept (%u KB read, %u not MP3)", (unsigned)eps.size(), (unsigned)(total / 1024),
              (unsigned)skipped_m4a);
-    if (eps.empty()) {
+    if (eps.size() == 0) {
         error = skipped_m4a ? "podcast này chỉ có định dạng m4a, thiết bị chưa phát được" : "RSS không có tập nào";
         return false;
     }
@@ -272,21 +323,21 @@ bool PodcastPlayer::NextItem(const Item& item, bool on_player_task, Item& next, 
     if (!LoadFeed(item.feed, on_player_task, error)) return false;
     std::lock_guard<std::mutex> lock(mutex_);
     int found = -1;
-    for (size_t i = 0; i < episodes_.size() && found < 0; i++) {
-        if (episodes_[i].url == item.url) found = (int)i;
+    for (int i = 0; i < episodes_.size() && found < 0; i++) {
+        if (item.url == episodes_.url(i)) found = i;
     }
     // Some hosts put a changing token in the URL
-    for (size_t i = 0; i < episodes_.size() && found < 0; i++) {
-        if (episodes_[i].title == item.title) found = (int)i;
+    for (int i = 0; i < episodes_.size() && found < 0; i++) {
+        if (item.title == episodes_.title(i)) found = i;
     }
     int index = item.forward ? found - 1 : found + 1;
-    if (found < 0 || index < 0 || index >= (int)episodes_.size()) {
+    if (found < 0 || index < 0 || index >= episodes_.size()) {
         error = "hết tập trong danh sách";
         return false;
     }
     next = item;
-    next.title = episodes_[index].title;
-    next.url = episodes_[index].url;
+    next.title = episodes_.title(index);
+    next.url = episodes_.url(index);
     return true;
 }
 
@@ -367,13 +418,13 @@ bool PodcastPlayer::PlayEpisode(int episode_index, bool forward, std::string& er
     Item item;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (episode_index < 0 || episode_index >= (int)episodes_.size()) {
+        if (episode_index < 0 || episode_index >= episodes_.size()) {
             error = "hết tập trong danh sách";
             return false;
         }
         item.feed = loaded_feed_;
-        item.title = episodes_[episode_index].title;
-        item.url = episodes_[episode_index].url;
+        item.title = episodes_.title(episode_index);
+        item.url = episodes_.url(episode_index);
         item.forward = forward;
     }
     return PlayItem(item, 0, error);
@@ -430,11 +481,11 @@ void PodcastPlayer::RegisterTools() {
             cJSON* arr = cJSON_AddArrayToObject(root, "episodes");
             std::lock_guard<std::mutex> lock(mutex_);
             int listed = 0;
-            for (size_t i = 0; i < episodes_.size() && listed < 20; i++) {
-                if (!filter.empty() && Lower(episodes_[i].title).find(filter) == std::string::npos) continue;
+            for (int i = 0; i < episodes_.size() && listed < 20; i++) {
+                if (!filter.empty() && Lower(episodes_.title(i)).find(filter) == std::string::npos) continue;
                 cJSON* o = cJSON_CreateObject();
                 cJSON_AddNumberToObject(o, "episode", (double)(i + 1));
-                cJSON_AddStringToObject(o, "title", episodes_[i].title.c_str());
+                cJSON_AddStringToObject(o, "title", episodes_.title(i));
                 cJSON_AddItemToArray(arr, o);
                 listed++;
             }

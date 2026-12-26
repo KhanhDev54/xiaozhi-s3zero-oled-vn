@@ -8,6 +8,7 @@
 //   resumed after talking to the assistant or after a power cut.
 // MCP tools: self.podcast.search / episodes / play / next / resume
 
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -30,9 +31,20 @@ private:
         std::string feed;
         int episodes = 0;
     };
-    struct Episode {
-        std::string title;
-        std::string url;
+    // Titles and URLs of all episodes sit in one block. As separate strings (under 1 KB each)
+    // they would take 20-30 KB of the scarce internal RAM; a large block goes to PSRAM.
+    struct EpisodeList {
+        struct Entry {
+            uint32_t title;
+            uint32_t url;
+        };
+        std::string text;  // zero-terminated strings
+        std::vector<Entry> entries;
+
+        int size() const { return (int)entries.size(); }
+        const char* title(int i) const { return text.c_str() + entries[i].title; }
+        const char* url(int i) const { return text.c_str() + entries[i].url; }
+        void Add(const std::string& title, const std::string& url);
     };
 
     // What is playing (kept in NVS together with the byte position)
@@ -65,7 +77,7 @@ private:
     std::mutex mutex_;
     std::vector<Show> shows_;
     std::string loaded_feed_;  // feed that episodes_ came from
-    std::vector<Episode> episodes_;
+    EpisodeList episodes_;
 };
 
 #endif  // ZERO_PODCAST_PLAYER_H

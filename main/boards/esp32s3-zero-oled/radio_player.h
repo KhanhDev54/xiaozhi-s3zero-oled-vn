@@ -98,6 +98,7 @@ private:
     void TaskLoop();
     EndReason Run(bool chained, size_t& position);
     bool SleepDue();
+    bool WaitUnlessStopped(int ms);
     void UpdateSpectrum(const std::vector<int16_t>& pcm, int rate);
 
     std::mutex mutex_;
@@ -111,6 +112,8 @@ private:
     std::atomic<bool> audible_{false};
     std::atomic<bool> podcast_{false};
     std::atomic<bool> stop_after_track_{false};
+    int64_t stop_after_set_us_ = 0;      // when stop_after_track_ was asked for
+    std::atomic<int64_t> ended_us_{0};  // when playback last ended
     std::atomic<int64_t> sleep_at_us_{0};
     std::atomic<uint8_t> levels_[kBands] = {};
     std::vector<int16_t> window_;  // latest samples, analysed by UpdateSpectrum()
