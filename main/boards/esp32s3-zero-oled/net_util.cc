@@ -130,6 +130,13 @@ bool HttpPostForm(const std::string& url, const std::string& form, const std::st
     return true;
 }
 
+void ClipUtf8(std::string& text, size_t max_bytes) {
+    if (text.size() <= max_bytes) return;
+    size_t end = max_bytes;
+    while (end > 0 && ((unsigned char)text[end] & 0xC0) == 0x80) end--;
+    text.resize(end);
+}
+
 std::string UrlEncode(const std::string& value) {
     std::string out;
     char buf[12];

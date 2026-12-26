@@ -106,6 +106,9 @@ bool RadioPlayer::PlayTrack(const Track& track) {
     }
     podcast_ = track.podcast;
     if (SleepDue()) sleep_at_us_ = 0;  // an old timer that ran out while nothing was playing
+    // "Stop after this episode" from an earlier listening session must not end this one
+    const int64_t recent = esp_timer_get_time() - 5 * 60 * 1000000LL;
+    if (stop_after_set_us_ < recent && ended_us_ < recent) stop_after_track_ = false;
     stop_requested_ = false;
     playing_ = true;
     task_running_ = true;
@@ -129,14 +132,23 @@ void RadioPlayer::Stop() {
 void RadioPlayer::TaskEntry(void* arg) {
     auto* self = static_cast<RadioPlayer*>(arg);
     self->TaskLoop();
+    self->ended_us_ = esp_timer_get_time();
     self->playing_ = false;
     self->task_running_ = false;
     vTaskDelete(nullptr);
 }
 
+bool RadioPlayer::WaitUnlessStopped(int ms) {
+    for (int t = 0; t < ms && !stop_requested_; t += 100) vTaskDelay(pdMS_TO_TICKS(100));
+    return !stop_requested_;
+}
+
 void RadioPlayer::TaskLoop() {
+    static const int kMaxReconnects = 5;
+    int reconnects = 0;
     for (bool chained = false;; chained = true) {
         size_t position = 0;
+        const int64_t started = esp_timer_get_time();
         EndReason reason = Run(chained, position);
         audible_ = false;
         for (auto& l : levels_) l = 0;
@@ -152,8 +164,18 @@ void RadioPlayer::TaskLoop() {
             interrupted_us_ = reason == EndReason::kInterrupted ? esp_timer_get_time() : 0;
             current = track_;
         }
+        if (!current.on_end) {
+            // A live station never ends by itself: the connection was lost, so connect again
+            if (reason != EndReason::kFailed && esp_timer_get_time() - started > 60 * 1000000LL) reconnects = 0;
+            const bool lost = reason == EndReason::kDropped || reason == EndReason::kCompleted ||
+                              (reason == EndReason::kFailed && reconnects > 0);
+            if (!lost || ++reconnects > kMaxReconnects) return;
+            ESP_LOGW(TAG, "Station lost, reconnecting (attempt %d)", reconnects);
+            if (!WaitUnlessStopped(reconnects * 2000)) return;
+            continue;
+        }
         Track next;
-        if (!current.on_end || !current.on_end(reason, position, next) || stop_requested_) return;
+        if (!current.on_end(reason, position, next) || stop_requested_) return;
         podcast_ = next.podcast;
         std::lock_guard<std::mutex> lock(mutex_);
         track_ = std::move(next);
@@ -178,6 +200,7 @@ static const int64_t kFadeUs = 10 * 1000000LL;  // fade out over the last 10 s
 
 void RadioPlayer::SetSleepTimer(int minutes, bool after_track) {
     stop_after_track_ = after_track;
+    stop_after_set_us_ = esp_timer_get_time();
     sleep_at_us_ = minutes > 0 ? esp_timer_get_time() + minutes * 60 * 1000000LL : 0;
 }
 
@@ -425,7 +448,12 @@ private:
         std::string media_url = url_;
         int64_t last_seq = -1;
         int failures = 0;
+        int64_t last_new = esp_timer_get_time();
         while (!stop_ && failures < 6) {
+            if (esp_timer_get_time() - last_new > 60 * 1000000LL) {
+                ESP_LOGW(TAG, "HLS: no new segment for a minute");
+                break;
+            }
             std::string body, err;
             if (!zero::HttpGetText(media_url, body, err)) {
                 ESP_LOGW(TAG, "HLS playlist: %s", err.c_str());
@@ -466,6 +494,11 @@ private:
                 Sleep(2000);
                 continue;
             }
+            if (last_seq >= 0 && segs.back().first + (int64_t)segs.size() < last_seq) {
+                // The server restarted and counts from the beginning again
+                ESP_LOGW(TAG, "HLS: sequence went back, joining again");
+                last_seq = -1;
+            }
             if (last_seq < 0) {
                 // Join near the live edge: the last two segments
                 last_seq = segs.size() > 2 ? segs[segs.size() - 3].first : segs.front().first - 1;
@@ -476,6 +509,7 @@ private:
                 if (sg.first <= last_seq) continue;
                 if (FetchSegment(sg.second)) {
                     failures = 0;
+                    last_new = esp_timer_get_time();
                 } else {
                     failures++;
                 }
@@ -562,6 +596,10 @@ RadioPlayer::EndReason RadioPlayer::Run(bool chained, size_t& position) {
         // Pre-buffer ~3 s (or wait up to 20 s) so the first handshakes do not stutter
         for (int i = 0; ok && i < 200 && !stop_requested_ && feeder->Buffered() < 96 * 1024; i++) {
             vTaskDelay(pdMS_TO_TICKS(100));
+            if (app.GetDeviceState() != kDeviceStateIdle) {  // the user called the assistant
+                feeder->Stop();
+                return EndReason::kInterrupted;
+            }
         }
         if (ok && feeder->Buffered() == 0) {
             ESP_LOGE(TAG, "HLS: no data received");
@@ -602,6 +640,10 @@ RadioPlayer::EndReason RadioPlayer::Run(bool chained, size_t& position) {
             url = loc;
             continue;
         }
+        if (code == 416 && offset > 0) {  // resuming at the very end of the file
+            http->Close();
+            return EndReason::kCompleted;
+        }
         if (code != 200 && code != 206) {
             ESP_LOGE(TAG, "Bad HTTP status %d", code);
             break;
@@ -627,16 +669,25 @@ RadioPlayer::EndReason RadioPlayer::Run(bool chained, size_t& position) {
 
     size_t read_total = 0;
     bool read_error = false;
-    // >0 bytes, 0 nothing yet (HLS buffer empty), -1 end of stream / error
+    // Read in short waits: with the default 30 s timeout a stalled server would keep the player
+    // from noticing that the user called the assistant or asked to stop.
+    static const int64_t kStallUs = 20 * 1000000LL;
+    int64_t last_data = esp_timer_get_time();
+    if (http) http->SetTimeout(1000);
+    // >0 bytes, 0 nothing yet, -1 end of stream / error
     auto read_some = [&](uint8_t* buf, size_t n) -> int {
         if (feeder) return feeder->Read(buf, n, 500);
         auto r = http->Read(reinterpret_cast<char*>(buf), n);
+        if (!r && r.error().code == NetworkErrc::Timeout && esp_timer_get_time() - last_data < kStallUs) {
+            return 0;
+        }
         if (!r) {
             ESP_LOGE(TAG, "Read failed: %s", r.error().ToString().c_str());
             read_error = true;
             return -1;
         }
         read_total += (size_t)*r;
+        last_data = esp_timer_get_time();
         return *r > 0 ? (int)*r : -1;
     };
     auto close_source = [&]() {
@@ -681,7 +732,8 @@ RadioPlayer::EndReason RadioPlayer::Run(bool chained, size_t& position) {
         }
         ESP_LOGI(TAG, "Skipped a %u KB ID3 tag", (unsigned)(id3 / 1024));
     }
-    StreamCodec sniffed = SniffCodec(acc);
+    // In the middle of a file (resumed podcast) the codec is known and the data starts mid-frame
+    StreamCodec sniffed = offset > 0 ? kind : SniffCodec(acc);
     if (sniffed != StreamCodec::kUnknown && sniffed != kind) {
         ESP_LOGW(TAG, "Header says %d, data looks like %d: using data", (int)kind, (int)sniffed);
         kind = sniffed;
@@ -723,6 +775,7 @@ RadioPlayer::EndReason RadioPlayer::Run(bool chained, size_t& position) {
         if (display) display->ShowNotification(((podcast ? "Podcast: " : "Radio: ") + name).c_str(), 3000);
     });
 
+    app.GetAudioService().KeepOutputAlive();
     std::vector<uint8_t> pcm(8192);
     std::vector<int16_t> out;
     const int out_rate = codec->output_sample_rate();
@@ -766,7 +819,12 @@ RadioPlayer::EndReason RadioPlayer::Run(bool chained, size_t& position) {
                                         : EndReason::kCompleted;
                 break;
             }
-            if (n == 0) continue;  // HLS buffer empty: check the device state again
+            if (n == 0) {
+                // No data yet: check the device state again. Keep the amplifier on, so that it is
+                // not being switched off at the moment the sound comes back.
+                app.GetAudioService().KeepOutputAlive();
+                continue;
+            }
             acc.insert(acc.end(), in.begin(), in.begin() + n);
             total_bytes += n;
         }
@@ -1000,7 +1058,7 @@ bool RadioPlayer::SearchStations(const std::string& query, bool vietnam_only, st
                 if (dup) continue;
                 s.name = JStr(it, "name");
                 s.tags = JStr(it, "tags");
-                if (s.tags.size() > 60) s.tags.resize(60);
+                zero::ClipUtf8(s.tags, 60);
                 s.country = JStr(it, "countrycode");
                 out.push_back(std::move(s));
             }

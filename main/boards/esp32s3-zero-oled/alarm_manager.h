@@ -61,6 +61,9 @@ private:
 
     volatile bool ringing_ = false;
     int ring_seconds_ = 0;
+    bool ring_in_talk_ = false;  // went off during a conversation: ring again when it ends
+    std::string ring_title_;
+    std::string ring_label_;
 
     bool night_enabled_ = true;
     int night_start_ = 22;

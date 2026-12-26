@@ -18,6 +18,10 @@ bool HttpGetText(const std::string& url, std::string& body, std::string& error,
 bool HttpPostForm(const std::string& url, const std::string& form, const std::string& referer,
                   std::string& body, std::string& error);
 
+// Shorten to at most max_bytes without cutting a UTF-8 character in half (half a character makes
+// the JSON sent to the server invalid).
+void ClipUtf8(std::string& text, size_t max_bytes);
+
 std::string UrlEncode(const std::string& value);
 
 }  // namespace zero

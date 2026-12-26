@@ -161,6 +161,10 @@ void AlarmManager::Ring(const std::string& title, const std::string& label) {
     if (RadioPlayer::GetInstance().IsPlaying()) RadioPlayer::GetInstance().Stop();
     ringing_ = true;
     ring_seconds_ = 0;
+    DeviceState st = Application::GetInstance().GetDeviceState();
+    ring_in_talk_ = st == kDeviceStateListening || st == kDeviceStateSpeaking || st == kDeviceStateConnecting;
+    ring_title_ = title;
+    ring_label_ = label;
     // Wake the screen up
     if (auto* bl = Board::GetInstance().GetBacklight()) bl->RestoreBrightness();
     night_active_ = false;
@@ -205,7 +209,11 @@ void AlarmManager::Tick() {
         ring_seconds_++;
         DeviceState st = app.GetDeviceState();
         if (st == kDeviceStateListening || st == kDeviceStateSpeaking || st == kDeviceStateConnecting) {
-            StopRinging();
+            // Calling the assistant stops the alarm, but a conversation that was already going on
+            // when it went off must not silence it.
+            if (!ring_in_talk_) StopRinging();
+        } else if (ring_in_talk_) {
+            Ring(std::string(ring_title_), std::string(ring_label_));
         } else if (ring_seconds_ >= kRingMaxSeconds) {
             StopRinging();
         } else if (ring_seconds_ % kRingEverySeconds == 0) {
@@ -241,18 +249,19 @@ void AlarmManager::Tick() {
         bool fire = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            for (size_t i = 0; i < alarms_.size(); i++) {
-                auto& a = alarms_[i];
-                if (a.enabled && a.hour == tmv.tm_hour && a.minute == tmv.tm_min) {
-                    fired = a;
-                    fire = true;
-                    if (!a.repeat_daily) {
-                        a.enabled = false;
-                        Save();
-                    }
-                    break;
+            bool changed = false;
+            // Look at all of them: a second one-off alarm at the same time would otherwise stay
+            // enabled and ring tomorrow
+            for (auto& a : alarms_) {
+                if (!a.enabled || a.hour != tmv.tm_hour || a.minute != tmv.tm_min) continue;
+                if (!fire) fired = a;
+                fire = true;
+                if (!a.repeat_daily) {
+                    a.enabled = false;
+                    changed = true;
                 }
             }
+            if (changed) Save();
         }
         if (fire) {
             char title[64];
